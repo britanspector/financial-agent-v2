@@ -1,0 +1,84 @@
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class AppUser(Base):
+    __tablename__ = "app_users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(30))
+    allowed_client_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    title: Mapped[str] = mapped_column(String(255), default="New session")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(Integer, index=True)
+    role: Mapped[str] = mapped_column(String(30))
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class ApprovalRequest(Base):
+    __tablename__ = "approval_requests"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    requester_id: Mapped[int] = mapped_column(Integer, index=True)
+    scope: Mapped[str] = mapped_column(String(100))
+    client_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reason: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(30), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    action: Mapped[str] = mapped_column(String(100))
+    resource: Mapped[str] = mapped_column(String(255))
+    policy_decision: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, index=True)
+
+
+FIN_TABLES = {
+    "users": {"user_id": String(100), "name_alias": String(100), "age_band": String(30), "risk_level": String(30), "region": String(50), "customer_tier": String(50), "created_at": String(50)},
+    "accounts": {"account_id": String(100), "user_id": String(100), "account_type": String(50), "status": String(30), "cash_balance": String(50)},
+    "holdings": {"account_id": String(100), "symbol": String(50), "quantity": String(50), "avg_cost": String(50), "updated_at": String(50)},
+    "transactions": {"transaction_id": String(100), "account_id": String(100), "symbol": String(50), "side": String(20), "quantity": String(50), "price": String(50), "trade_time": String(50)},
+    "query_base_info": {"user_id": String(100), "snapshot_date": String(50), "investable_asset": String(50), "total_asset": String(50), "cash_asset": String(50), "risk_tolerance_score": Float, "investment_experience_years": Integer, "investment_horizon": String(50), "liquidity_need_score": Float, "active_trading_days_90d": Integer, "trade_enabled": Integer, "margin_enabled": Integer, "short_selling_enabled": Integer, "max_allowed_product_risk_level": String(30), "asset_bucket": String(50)},
+    "margin_info": {"user_id": String(100), "snapshot_date": String(50), "margin_account_id": String(100), "credit_limit": String(50), "financing_balance": String(50), "securities_lending_balance": String(50), "collateral_market_value": String(50), "cash_balance": String(50), "available_credit": String(50), "maintenance_margin_ratio": Float, "warning_line": Float, "liquidation_line": Float, "credit_utilization": Float, "margin_call_flag": Integer, "forced_liquidation_flag": Integer},
+    "margin_daily": {"user_id": String(100), "trade_date": String(50), "collateral_market_value": String(50), "financing_balance": String(50), "securities_lending_balance": String(50), "cash_balance": String(50), "maintenance_margin_ratio": Float, "credit_utilization": Float, "daily_realized_pnl": String(50), "daily_unrealized_pnl_change": String(50), "daily_total_costs": String(50), "daily_profit_loss": String(50), "daily_return": Float, "margin_call_flag": Integer, "forced_liquidation_flag": Integer, "collateral_injection_amount": String(50), "deleveraging_amount": String(50)},
+    "industry_position": {"user_id": String(100), "snapshot_date": String(50), "industry_code": String(50), "market_value": String(50), "weight": Float, "cost_value": String(50), "profit_loss": String(50), "profit_loss_pct": Float, "position_rank": Integer},
+    "stock_position": {"user_id": String(100), "snapshot_date": String(50), "stock_code": String(50), "industry_code": String(50), "quantity": String(50), "market_price": String(50), "market_value": String(50), "cost_price": String(50), "cost_value": String(50), "weight": Float, "profit_loss": String(50), "profit_loss_pct": Float, "holding_days": Integer, "last_trade_date": String(50)},
+    "report_metrics": {"user_id": String(100), "report_date": String(50), "period_start": String(50), "period_end": String(50), "beginning_equity": String(50), "period_net_pnl": String(50), "realized_pnl": String(50), "beginning_unrealized_pnl": String(50), "ending_unrealized_pnl": String(50), "financing_interest": String(50), "securities_lending_fee": String(50), "transaction_fees": String(50), "other_fees": String(50), "portfolio_return": Float, "annualized_return": Float, "volatility": Float, "max_drawdown": Float, "sharpe_ratio": Float, "win_rate": Float, "turnover_rate": Float, "average_holding_days": Float, "profit_trade_ratio": Float, "margin_contribution": Float, "benchmark_excess_return": Float},
+    "factors": {"user_id": String(100), "snapshot_date": String(50), "market_beta": Float, "size_exposure": Float, "value_exposure": Float, "growth_exposure": Float, "momentum_exposure": Float, "quality_exposure": Float, "volatility_exposure": Float, "liquidity_exposure": Float, "leverage_exposure": Float, "concentration_exposure": Float},
+    "user_return_rank": {"user_id": String(100), "rank_date": String(50), "peer_group_key": String(100), "peer_group_size": Integer, "period_return": Float, "benchmark_excess_return": Float, "return_rank": Integer, "return_percentile": Float, "drawdown_rank": Integer, "risk_adjusted_rank": Integer},
+}
+
+def _make_fin_model(source_name: str, columns: dict[str, Any]) -> type[Base]:
+    attrs: dict[str, Any] = {"__tablename__": f"fin_{source_name}", "id": mapped_column(Integer, primary_key=True, autoincrement=True)}
+    attrs.update({name: mapped_column(type_, nullable=True) for name, type_ in columns.items()})
+    return type(f"Fin{source_name.title().replace('_', '')}", (Base,), attrs)
+
+FIN_MODELS = {name: _make_fin_model(name, columns) for name, columns in FIN_TABLES.items()}
+globals().update(FIN_MODELS)
