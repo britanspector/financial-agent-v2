@@ -12,7 +12,27 @@ from app.schemas import TokenOut, UserOut
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
-@router.post("/login", response_model=TokenOut)
+@router.post(
+    "/login",
+    response_model=TokenOut,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["username", "password"],
+                        "properties": {
+                            "username": {"type": "string", "example": "advisor1"},
+                            "password": {"type": "string", "example": "Advisor123!"},
+                        },
+                    }
+                }
+            },
+        }
+    },
+)
 async def login(request: Request, session: AsyncSession = Depends(get_session)):
     payload = await request.json() if "application/json" in request.headers.get("content-type", "") else parse_qs((await request.body()).decode())
     username = payload.get("username", [None])[0] if isinstance(payload.get("username"), list) else payload.get("username")
