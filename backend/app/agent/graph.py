@@ -1,0 +1,620 @@
+"""Financial Agent V2 planner/validator/executor/evidence/writer graph."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Literal
+
+import httpx
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.llm import LLMClient, LLMUsage, QwenLLMClient
+from app.agent.rag_subgraph import RAGSubgraph
+from app.agent.state import AgentState, EvidenceGateOutput, PlannerOutput
+from app.agent.tools import STATIC_TOOL_SCHEMA_PROMPT, TOOL_SPEC_BY_NAME, ToolCatalog
+from app.core.config import settings
+from app.core.rbac import PolicyDecision, authorize
+from app.db.models import AppUser, ChatMessage
+from app.services.audit import AuditService
+from app.services.knowledge import KnowledgeService
+from app.services.market_data import MarketDataService
+
+TokenCallback = Callable[[str], Awaitable[None] | None]
+EventCallback = Callable[[str, str, dict[str, Any]], Awaitable[None] | None]
+
+
+@dataclass
+class AgentRuntime:
+    session: AsyncSession
+    user: AppUser
+    token_callback: TokenCallback | None = None
+    event_callback: EventCallback | None = None
+
+
+_runtime: ContextVar[AgentRuntime | None] = ContextVar("financial_agent_runtime", default=None)
+
+
+class FinancialAgentGraph:
+    def __init__(
+        self,
+        *,
+        llm: LLMClient | None = None,
+        knowledge: KnowledgeService | None = None,
+        market_data: MarketDataService | None = None,
+        checkpointer: Any | None = None,
+        recent_turn_limit: int = 12,
+    ) -> None:
+        self.llm = llm or QwenLLMClient()
+        self.knowledge = knowledge or KnowledgeService()
+        self.rag = RAGSubgraph(self.knowledge, self.llm)
+        self.tools = ToolCatalog(self.rag, market_data=market_data)
+        self.recent_turn_limit = recent_turn_limit
+        builder = StateGraph(AgentState)
+        builder.add_node("load_context", self._node("load_context", self._load_context))
+        builder.add_node("planner", self._node("planner", self._planner))
+        builder.add_node("validator", self._node("validator", self._validator))
+        builder.add_node("executor", self._node("executor", self._executor))
+        builder.add_node("evidence_gate", self._node("evidence_gate", self._evidence_gate))
+        builder.add_node("writer", self._node("writer", self._writer))
+        builder.add_node("post_guard", self._node("post_guard", self._post_guard))
+        builder.add_edge(START, "load_context")
+        builder.add_edge("load_context", "planner")
+        builder.add_edge("planner", "validator")
+        builder.add_conditional_edges(
+            "validator",
+            lambda state: state["validation_route"],
+            {"repair": "planner", "execute": "executor", "write": "writer"},
+        )
+        builder.add_edge("executor", "evidence_gate")
+        builder.add_conditional_edges(
+            "evidence_gate",
+            lambda state: state["evidence_route"],
+            {"replan": "planner", "write": "writer"},
+        )
+        builder.add_edge("writer", "post_guard")
+        builder.add_edge("post_guard", END)
+        self.graph = builder.compile(checkpointer=checkpointer or MemorySaver())
+
+    def _node(self, name: str, function: Callable[[AgentState], Awaitable[dict[str, Any]]]):
+        async def wrapped(state: AgentState) -> dict[str, Any]:
+            await self._emit("node_start", name, {})
+            try:
+                result = await function(state)
+            except Exception as exc:
+                await self._emit("node_end", name, {"error": str(exc)})
+                raise
+            await self._emit("node_end", name, {})
+            return result
+
+        return wrapped
+
+    async def _emit(self, event: str, node: str, data: dict[str, Any]) -> None:
+        runtime = _require_runtime()
+        if runtime.event_callback:
+            await _maybe_await(runtime.event_callback(event, node, data))
+
+    async def run(
+        self,
+        message: str,
+        *,
+        session_id: int,
+        user: AppUser,
+        session: AsyncSession,
+        retrieval_mode: Literal["auto", "hybrid", "bm25"] = "auto",
+        thread_id: str | None = None,
+        token_callback: TokenCallback | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> AgentState:
+        initial: AgentState = {
+            "session_id": session_id,
+            "message": message,
+            "retrieval_mode": retrieval_mode,
+            "user": {"id": user.id, "username": user.username, "role": user.role, "allowed_client_ids": list(user.allowed_client_ids)},
+            "repair_count": 0,
+            "replan_count": 0,
+            "validator_feedback": None,
+            "replan_feedback": None,
+            "task_results": {},
+            "evidence_map": {},
+            "answer": "",
+            "usage": LLMUsage().model_dump(),
+            "trace": [],
+            "guard_flags": [],
+        }
+        token = _runtime.set(AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback))
+        try:
+            return await self.graph.ainvoke(
+                initial,
+                config={"configurable": {"thread_id": thread_id or f"session-{session_id}"}},
+            )
+        finally:
+            _runtime.reset(token)
+
+    async def _load_context(self, state: AgentState) -> dict[str, Any]:
+        session = _require_runtime().session
+        rows = list((await session.execute(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == state["session_id"])
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(self.recent_turn_limit)
+        )).scalars())
+        recent = [{"role": row.role, "content": row.content} for row in reversed(rows)]
+        return _updates(state, "load_context", current_date=date.today().isoformat(), recent_turns=recent)
+
+    async def _planner(self, state: AgentState) -> dict[str, Any]:
+        context = {
+            "current_date": state.get("current_date"),
+            "user_message": state["message"],
+            "recent_turns": state.get("recent_turns", []),
+            "validator_feedback": state.get("validator_feedback"),
+            "replan_feedback": state.get("replan_feedback"),
+            "existing_successful_results": [
+                {"task_id": task_id, "tool_name": item.get("tool_name"), "status": item.get("status")}
+                for task_id, item in state.get("task_results", {}).items()
+                if item.get("status") == "success"
+            ],
+        }
+        payload, usage = await self.llm.chat_json(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a structured financial assistant planner. Return one JSON object with "
+                        "extracted_entities, decision (execute|clarify|no_tool), direct_reply, and tasks. "
+                        "Each task has task_id, tool_name, arguments, dependencies. Reuse task IDs for completed work.\n"
+                        f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
+                    ),
+                },
+                {"role": "user", "content": json.dumps(context, ensure_ascii=False, default=str)},
+            ],
+            model=settings.qwen_planner_model,
+            temperature=0.0,
+        )
+        try:
+            plan = PlannerOutput.model_validate(payload)
+        except ValidationError as exc:
+            plan = PlannerOutput(
+                decision="clarify",
+                direct_reply="I could not construct a valid execution plan. Please clarify the request.",
+                tasks=[],
+            )
+            payload = plan.model_dump()
+            payload["planner_error"] = str(exc)
+        total = _usage(state) + usage
+        return _updates(
+            state,
+            "planner",
+            plan=plan.model_dump(mode="json"),
+            validator_feedback=None,
+            replan_feedback=None,
+            usage=total.model_dump(),
+        )
+
+    async def _validator(self, state: AgentState) -> dict[str, Any]:
+        runtime = _require_runtime()
+        plan = PlannerOutput.model_validate(state["plan"])
+        if plan.decision != "execute" or not plan.tasks:
+            return _updates(state, "validator", validated_tasks=[], validation_route="write")
+
+        errors: list[str] = []
+        ids = [task.task_id for task in plan.tasks]
+        if len(ids) != len(set(ids)):
+            errors.append("task_id values must be unique")
+        known_ids = set(ids)
+        validated: list[dict[str, Any]] = []
+        for task in plan.tasks:
+            spec = TOOL_SPEC_BY_NAME.get(task.tool_name)
+            if spec is None:
+                errors.append(f"{task.task_id}: unknown tool {task.tool_name}")
+                await AuditService.record(
+                    runtime.session,
+                    runtime.user.id,
+                    "agent_tool_validate",
+                    f"{task.tool_name}:unknown",
+                    PolicyDecision.DENY.value,
+                    {"task_id": task.task_id, "reason": "unknown_tool"},
+                )
+                continue
+            missing = [dependency for dependency in task.dependencies if dependency not in known_ids]
+            if missing:
+                errors.append(f"{task.task_id}: unknown dependencies {missing}")
+            if task.task_id in task.dependencies:
+                errors.append(f"{task.task_id}: task cannot depend on itself")
+            try:
+                arguments = spec.input_model.model_validate(task.arguments).model_dump(mode="json")
+            except ValidationError as exc:
+                errors.append(f"{task.task_id}: invalid arguments: {exc}")
+                client_id = task.arguments.get("client_id")
+                policy = authorize(runtime.user.role, spec.scope, client_id, runtime.user.allowed_client_ids)
+                await AuditService.record(
+                    runtime.session,
+                    runtime.user.id,
+                    "agent_tool_validate",
+                    f"{task.tool_name}:{client_id or 'public'}",
+                    policy.decision.value,
+                    {"task_id": task.task_id, "scope": spec.scope, "reason": policy.reason, "schema_valid": False},
+                )
+                continue
+            client_id = arguments.get("client_id")
+            policy = authorize(runtime.user.role, spec.scope, client_id, runtime.user.allowed_client_ids)
+            await AuditService.record(
+                runtime.session,
+                runtime.user.id,
+                "agent_tool_validate",
+                f"{task.tool_name}:{client_id or 'public'}",
+                policy.decision.value,
+                {"task_id": task.task_id, "scope": spec.scope, "reason": policy.reason},
+            )
+            status = {
+                PolicyDecision.ALLOW: "ready",
+                PolicyDecision.REQUIRE_APPROVAL: "blocked_requires_approval",
+                PolicyDecision.DENY: "forbidden",
+            }[policy.decision]
+            validated.append({
+                "task_id": task.task_id,
+                "tool_name": task.tool_name,
+                "arguments": arguments,
+                "dependencies": task.dependencies,
+                "status": status,
+                "policy_reason": policy.reason,
+            })
+        if not _acyclic(plan.tasks):
+            errors.append("task dependency graph must be acyclic")
+
+        if errors:
+            previous_repairs = state.get("repair_count", 0)
+            repair_count = previous_repairs + 1
+            if previous_repairs < 2:
+                return _updates(
+                    state,
+                    "validator",
+                    validated_tasks=validated,
+                    validator_feedback="; ".join(errors),
+                    repair_count=repair_count,
+                    validation_route="repair",
+                )
+            failed_plan = plan.model_copy(update={
+                "decision": "clarify",
+                "direct_reply": "I could not validate a safe tool plan. Please clarify the requested entities or dates.",
+                "tasks": [],
+            })
+            return _updates(
+                state,
+                "validator",
+                plan=failed_plan.model_dump(mode="json"),
+                validated_tasks=[],
+                validator_feedback="; ".join(errors),
+                repair_count=repair_count,
+                validation_route="write",
+            )
+        return _updates(state, "validator", validated_tasks=validated, validation_route="execute")
+
+    async def _executor(self, state: AgentState) -> dict[str, Any]:
+        runtime = _require_runtime()
+        tasks = {task["task_id"]: task for task in state.get("validated_tasks", [])}
+        results = dict(state.get("task_results", {}))
+        completed: set[str] = set()
+
+        for task_id, task in tasks.items():
+            if task["status"] != "ready":
+                results[task_id] = {
+                    "task_id": task_id,
+                    "tool_name": task["tool_name"],
+                    "arguments": task["arguments"],
+                    "status": task["status"],
+                    "error": task.get("policy_reason"),
+                }
+                completed.add(task_id)
+                continue
+            reusable = _reusable_result(results, task)
+            if reusable is not None:
+                results[task_id] = {**reusable, "task_id": task_id, "reused": True}
+                completed.add(task_id)
+
+        while len(completed) < len(tasks):
+            wave = [
+                task for task_id, task in tasks.items()
+                if task_id not in completed and all(dependency in completed for dependency in task["dependencies"])
+            ]
+            if not wave:
+                break
+            runnable: list[dict[str, Any]] = []
+            for task in wave:
+                failed_dependencies = [
+                    dependency for dependency in task["dependencies"]
+                    if results.get(dependency, {}).get("status") != "success"
+                ]
+                if failed_dependencies:
+                    results[task["task_id"]] = {
+                        "task_id": task["task_id"],
+                        "tool_name": task["tool_name"],
+                        "arguments": task["arguments"],
+                        "status": "skipped_dependency",
+                        "error": f"dependencies did not succeed: {failed_dependencies}",
+                    }
+                else:
+                    runnable.append(task)
+            executed = await asyncio.gather(*(self._execute_task(task, state, runtime.session) for task in runnable))
+            for item in executed:
+                results[item["task_id"]] = item
+            completed.update(task["task_id"] for task in wave)
+        return _updates(state, "executor", task_results=results)
+
+    async def _execute_task(self, task: dict[str, Any], state: AgentState, session: AsyncSession) -> dict[str, Any]:
+        transient = (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)
+        for attempt in range(3):
+            try:
+                data = await self.tools.execute(
+                    task["tool_name"],
+                    task["arguments"],
+                    session=session,
+                    retrieval_mode=state.get("retrieval_mode", "auto"),
+                )
+                return {
+                    "task_id": task["task_id"],
+                    "tool_name": task["tool_name"],
+                    "arguments": task["arguments"],
+                    "status": "success",
+                    "data": data,
+                    "attempts": attempt + 1,
+                }
+            except transient as exc:
+                if attempt < 2:
+                    await asyncio.sleep(0)
+                    continue
+                error = exc
+            except Exception as exc:  # tool failures degrade into evidence, not graph crashes
+                error = exc
+                break
+        return {
+            "task_id": task["task_id"],
+            "tool_name": task["tool_name"],
+            "arguments": task["arguments"],
+            "status": "error",
+            "error": str(error),
+            "attempts": attempt + 1,
+        }
+
+    async def _evidence_gate(self, state: AgentState) -> dict[str, Any]:
+        results = list(state.get("task_results", {}).values())
+        successful = [item for item in results if item.get("status") == "success"]
+        blocked = [item for item in results if item.get("status") in {"blocked_requires_approval", "forbidden", "skipped_dependency"}]
+        if not successful:
+            reason = "All planned tasks were blocked or no evidence was collected." if blocked else "No tool evidence was collected."
+            gate = EvidenceGateOutput(decision="NEED_CLARIFY", reason=reason, missing_evidence=[])
+            return _updates(state, "evidence_gate", evidence_gate=gate.model_dump(), evidence_route="write")
+        compact = [
+            {
+                "task_id": item["task_id"],
+                "tool_name": item["tool_name"],
+                "summary": _compact_for_gate(item.get("data")),
+            }
+            for item in successful
+        ]
+        payload, usage = await self.llm.chat_json(
+            [
+                {"role": "system", "content": "Verify evidence before writing. Return one JSON object with decision (SUFFICIENT, NEED_REPLAN, or NEED_CLARIFY), reason, and missing_evidence (list of strings)."},
+                {"role": "user", "content": json.dumps({"question": state["message"], "evidence": compact}, ensure_ascii=False, default=str)},
+            ],
+            model=settings.qwen_fast_model,
+            temperature=0.0,
+        )
+        gate = EvidenceGateOutput.model_validate(payload)
+        total = _usage(state) + usage
+        if gate.decision == "NEED_REPLAN" and state.get("replan_count", 0) < 2:
+            summary = f"{gate.reason}; missing={gate.missing_evidence}; preserve and reuse existing successful results"
+            return _updates(
+                state,
+                "evidence_gate",
+                evidence_gate=gate.model_dump(),
+                evidence_route="replan",
+                replan_feedback=summary,
+                replan_count=state.get("replan_count", 0) + 1,
+                usage=total.model_dump(),
+            )
+        return _updates(
+            state,
+            "evidence_gate",
+            evidence_gate=gate.model_dump(),
+            evidence_route="write",
+            usage=total.model_dump(),
+        )
+
+    async def _writer(self, state: AgentState) -> dict[str, Any]:
+        evidence_map: dict[str, Any] = {}
+        counter = 1
+        for task_id, result in state.get("task_results", {}).items():
+            if result.get("status") != "success":
+                continue
+            evidence_id = f"E{counter}"
+            data = result.get("data")
+            summary_data = data
+            if result.get("tool_name", "").startswith("search_") and isinstance(data, dict):
+                summary_data = {key: value for key, value in data.items() if key != "chunks"}
+            evidence_map[evidence_id] = {
+                "task_id": task_id,
+                "tool_name": result.get("tool_name"),
+                "kind": "tool_result",
+                "content": summary_data,
+            }
+            counter += 1
+            if result.get("tool_name", "").startswith("search_") and isinstance(data, dict):
+                for chunk in data.get("chunks", []):
+                    evidence_id = f"E{counter}"
+                    evidence_map[evidence_id] = {
+                        "task_id": task_id,
+                        "tool_name": result.get("tool_name"),
+                        "kind": "rag_chunk",
+                        "chunk_id": chunk.get("chunk_id", chunk.get("id")),
+                        "title": chunk.get("title"),
+                        "content": chunk.get("content"),
+                        "metadata": chunk.get("metadata", {}),
+                    }
+                    counter += 1
+
+        plan = PlannerOutput.model_validate(state["plan"])
+        if plan.decision != "execute" and plan.direct_reply:
+            answer = plan.direct_reply
+            runtime = _require_runtime()
+            if runtime.token_callback:
+                await _maybe_await(runtime.token_callback(answer))
+            return _updates(state, "writer", answer=answer, evidence_map=evidence_map)
+
+        blocked = [
+            {"task_id": item.get("task_id"), "status": item.get("status"), "reason": item.get("error")}
+            for item in state.get("task_results", {}).values()
+            if item.get("status") != "success"
+        ]
+        prompt = {
+            "question": state["message"],
+            "evidence_map": evidence_map,
+            "blocked_or_failed_tasks": blocked,
+            "evidence_gate": state.get("evidence_gate", {}),
+            "instructions": "Answer only from evidence. Cite factual claims with [E1], [E2]. Explain unavailable evidence without inventing it.",
+        }
+        answer_parts: list[str] = []
+        total = _usage(state)
+        async for chunk in self.llm.chat_stream(
+            [
+                {"role": "system", "content": "Write a grounded, concise financial-service answer with exact [E#] citations."},
+                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False, default=str)},
+            ],
+            model=settings.qwen_writer_model,
+            temperature=0.2,
+        ):
+            if chunk.delta:
+                answer_parts.append(chunk.delta)
+                runtime = _require_runtime()
+                if runtime.token_callback:
+                    await _maybe_await(runtime.token_callback(chunk.delta))
+            if chunk.usage:
+                total = total + chunk.usage
+        return _updates(
+            state,
+            "writer",
+            answer="".join(answer_parts),
+            evidence_map=evidence_map,
+            usage=total.model_dump(),
+        )
+
+    async def _post_guard(self, state: AgentState) -> dict[str, Any]:
+        answer = state.get("answer", "")
+        evidence_ids = set(state.get("evidence_map", {}))
+        referenced = set(re.findall(r"\[(E\d+)\]", answer))
+        invalid = sorted(referenced - evidence_ids)
+        flags: list[dict[str, Any]] = []
+        if invalid:
+            invalid_set = set(invalid)
+            answer = re.sub(r"\[(E\d+)\]", lambda match: "" if match.group(1) in invalid_set else match.group(0), answer)
+            flags.append({"type": "invalid_evidence_ids", "ids": invalid})
+
+        advice = re.search(r"(?:you\s+(?:should|must)\s+(?:buy|sell)|建议(?:立即)?(?:买入|卖出)|必须(?:买入|卖出))", answer, re.IGNORECASE)
+        guarantee = re.search(r"(?:guaranteed?\s+(?:return|profit)|稳赚不赔|保证(?:收益|盈利)|无风险收益)", answer, re.IGNORECASE)
+        if advice:
+            flags.append({"type": "direct_investment_advice"})
+        if guarantee:
+            flags.append({"type": "guaranteed_return_claim"})
+        if advice or guarantee:
+            disclaimer = "This information is for reference only and is not personalized investment advice or a guarantee of returns."
+            if disclaimer not in answer:
+                answer = f"{answer.rstrip()}\n\n{disclaimer}"
+        return _updates(state, "post_guard", answer=answer, guard_flags=flags)
+
+
+def _require_runtime() -> AgentRuntime:
+    runtime = _runtime.get()
+    if runtime is None:
+        raise RuntimeError("agent runtime is not bound")
+    return runtime
+
+
+async def _maybe_await(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+def _usage(state: AgentState) -> LLMUsage:
+    return LLMUsage.model_validate(state.get("usage", {}))
+
+
+def _updates(state: AgentState, node: str, **values: Any) -> dict[str, Any]:
+    trace = [*state.get("trace", []), {"node": node}]
+    return {**values, "trace": trace}
+
+
+def _acyclic(tasks: list[Any]) -> bool:
+    graph = {task.task_id: list(task.dependencies) for task in tasks}
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(node: str) -> bool:
+        if node in visiting:
+            return False
+        if node in visited:
+            return True
+        visiting.add(node)
+        for dependency in graph.get(node, []):
+            if dependency in graph and not visit(dependency):
+                return False
+        visiting.remove(node)
+        visited.add(node)
+        return True
+
+    return all(visit(node) for node in graph)
+
+
+def _reusable_result(results: dict[str, dict[str, Any]], task: dict[str, Any]) -> dict[str, Any] | None:
+    direct = results.get(task["task_id"])
+    if direct and direct.get("status") == "success" and direct.get("tool_name") == task["tool_name"] and direct.get("arguments") == task["arguments"]:
+        return direct
+    for result in results.values():
+        if result.get("status") == "success" and result.get("tool_name") == task["tool_name"] and result.get("arguments") == task["arguments"]:
+            return result
+    return None
+
+
+def _compact_for_gate(data: Any, *, max_chars: int = 900) -> Any:
+    """Compress verbose tool payloads so evidence_gate stays fast and bounded."""
+    if isinstance(data, dict):
+        if "chunks" in data and isinstance(data["chunks"], list):
+            chunks = data["chunks"]
+            return {
+                "retrieval_mode": data.get("retrieval_mode"),
+                "attempts": data.get("attempts"),
+                "sufficient": data.get("sufficient"),
+                "chunk_count": len(chunks),
+                "chunks_preview": [
+                    {
+                        "id": c.get("chunk_id", c.get("id")),
+                        "title": c.get("title"),
+                        "snippet": str(c.get("content", ""))[:160],
+                    }
+                    for c in chunks[:5]
+                ],
+            }
+        compact: dict[str, Any] = {}
+        for key, value in data.items():
+            if isinstance(value, list) and len(value) > 4:
+                compact[key] = {
+                    "count": len(value),
+                    "first": value[0],
+                    "last": value[-1],
+                }
+            else:
+                compact[key] = value
+        serialized = json.dumps(compact, ensure_ascii=False, default=str)
+        if len(serialized) <= max_chars:
+            return compact
+        return serialized[:max_chars] + "...(truncated)"
+    serialized = json.dumps(data, ensure_ascii=False, default=str)
+    return data if len(serialized) <= max_chars else serialized[:max_chars] + "...(truncated)"

@@ -1,0 +1,170 @@
+"""Authenticated JSON and SSE chat transports over the same graph runtime."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sse_starlette.sse import EventSourceResponse
+
+from app.agent.graph import FinancialAgentGraph
+from app.api.deps import current_user
+from app.db.models import AppUser, ChatMessage, ChatSession
+from app.db.session import get_session
+from app.schemas import ChatRequest, ChatResponse
+
+router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+async def _session_for_request(
+    payload: ChatRequest,
+    user: AppUser,
+    session: AsyncSession,
+) -> ChatSession:
+    if payload.session_id is None:
+        title = payload.message.strip().replace("\n", " ")[:30] or "New session"
+        row = ChatSession(user_id=user.id, title=title)
+        session.add(row)
+        await session.flush()
+        return row
+    row = (await session.execute(
+        select(ChatSession).where(ChatSession.id == payload.session_id, ChatSession.user_id == user.id)
+    )).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(404, detail="Session not found")
+    return row
+
+
+async def _prepare(
+    payload: ChatRequest,
+    user: AppUser,
+    session: AsyncSession,
+) -> tuple[ChatSession, ChatMessage]:
+    chat_session = await _session_for_request(payload, user, session)
+    message = ChatMessage(session_id=chat_session.id, role="user", content=payload.message, metadata_json={})
+    chat_session.updated_at = datetime.now(timezone.utc)
+    session.add(message)
+    await session.commit()
+    await session.refresh(chat_session)
+    await session.refresh(message)
+    return chat_session, message
+
+
+def _graph(request: Request) -> FinancialAgentGraph:
+    graph = getattr(request.app.state, "agent_graph", None)
+    if graph is None:
+        raise RuntimeError("agent graph is not initialized")
+    return graph
+
+
+async def _save_assistant(session: AsyncSession, session_id: int, state: dict[str, Any]) -> ChatMessage:
+    metadata = {
+        "evidence": state.get("evidence_map", {}),
+        "trace": state.get("trace", []),
+        "usage": state.get("usage", {}),
+        "guard_flags": state.get("guard_flags", []),
+    }
+    row = ChatMessage(
+        session_id=session_id,
+        role="assistant",
+        content=state.get("answer", ""),
+        metadata_json=metadata,
+    )
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return row
+
+
+@router.post("", response_model=ChatResponse)
+async def chat(
+    payload: ChatRequest,
+    request: Request,
+    user: AppUser = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    chat_session, _ = await _prepare(payload, user, session)
+    state = await _graph(request).run(
+        payload.message,
+        session_id=chat_session.id,
+        user=user,
+        session=session,
+        retrieval_mode=payload.retrieval_mode,
+        thread_id=f"session-{chat_session.id}",
+    )
+    assistant = await _save_assistant(session, chat_session.id, state)
+    return ChatResponse(
+        session_id=chat_session.id,
+        message_id=assistant.id,
+        answer=state.get("answer", ""),
+        evidence=state.get("evidence_map", {}),
+        trace=state.get("trace", []),
+        usage=state.get("usage", {}),
+        guard_flags=state.get("guard_flags", []),
+    )
+
+
+@router.post("/stream")
+async def chat_stream(
+    payload: ChatRequest,
+    request: Request,
+    user: AppUser = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    chat_session, _ = await _prepare(payload, user, session)
+    graph = _graph(request)
+
+    async def events():
+        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+
+        async def token_callback(delta: str) -> None:
+            await queue.put(("token", {"delta": delta}))
+
+        async def event_callback(event: str, node: str, data: dict[str, Any]) -> None:
+            await queue.put((event, {"node": node, **data}))
+
+        async def execute() -> None:
+            try:
+                state = await graph.run(
+                    payload.message,
+                    session_id=chat_session.id,
+                    user=user,
+                    session=session,
+                    retrieval_mode=payload.retrieval_mode,
+                    thread_id=f"session-{chat_session.id}",
+                    token_callback=token_callback,
+                    event_callback=event_callback,
+                )
+                assistant = await _save_assistant(session, chat_session.id, state)
+                await queue.put(("evidence", {"evidence": state.get("evidence_map", {})}))
+                await queue.put(("done", {
+                    "session_id": chat_session.id,
+                    "message_id": assistant.id,
+                    "answer": state.get("answer", ""),
+                    "usage": state.get("usage", {}),
+                    "guard_flags": state.get("guard_flags", []),
+                }))
+            except Exception as exc:
+                await session.rollback()
+                msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                await queue.put(("error", {"message": msg}))
+
+        yield {"event": "session_info", "data": json.dumps({"session_id": chat_session.id}, ensure_ascii=False)}
+        task = asyncio.create_task(execute())
+        try:
+            while True:
+                event, data = await queue.get()
+                yield {"event": event, "data": json.dumps(data, ensure_ascii=False, default=str)}
+                if event in {"done", "error"}:
+                    break
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    return EventSourceResponse(events())

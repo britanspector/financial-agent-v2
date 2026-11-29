@@ -36,6 +36,7 @@ class KnowledgeSearch(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=5, ge=1, le=50)
     source_type: Literal["research_report", "regulatory_knowledge", "business_knowledge"] | None = None
+    mode: Literal["auto", "hybrid", "bm25"] = "auto"
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -46,3 +47,29 @@ class KnowledgeSearch(BaseModel):
             }
         }
     )
+
+
+class ChatRequest(BaseModel):
+    session_id: int | None = None
+    message: str = Field(min_length=1, max_length=20_000)
+    retrieval_mode: Literal["auto", "hybrid", "bm25"] = "auto"
+
+
+class ChatResponse(BaseModel):
+    session_id: int
+    message_id: int
+    answer: str
+    evidence: dict[str, Any]
+    trace: list[dict[str, Any]]
+    usage: dict[str, Any]
+    guard_flags: list[dict[str, Any]]
+
+
+class MessageOut(BaseModel):
+    id: int
+    role: str
+    content: str
+    metadata_json: dict[str, Any]
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

@@ -1,0 +1,201 @@
+"""Mockable asynchronous LLM boundary and DashScope OpenAI-compatible client."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import AsyncIterator, Sequence
+from typing import Any, Protocol
+
+import httpx
+from pydantic import BaseModel
+
+from app.core.config import settings
+
+
+class LLMUsage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    latency_ms: int = 0
+
+    def __add__(self, other: "LLMUsage") -> "LLMUsage":
+        return LLMUsage(
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            completion_tokens=self.completion_tokens + other.completion_tokens,
+            cached_tokens=self.cached_tokens + other.cached_tokens,
+            latency_ms=self.latency_ms + other.latency_ms,
+        )
+
+
+class StreamChunk(BaseModel):
+    delta: str = ""
+    usage: LLMUsage | None = None
+    done: bool = False
+
+
+class LLMClient(Protocol):
+    async def chat_json(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        model: str,
+        temperature: float = 0.0,
+        response_format: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], LLMUsage]: ...
+
+    def chat_stream(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        model: str,
+        temperature: float = 0.2,
+    ) -> AsyncIterator[StreamChunk]: ...
+
+
+class QwenLLMClient:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        base_url: str | None = None,
+        client: httpx.AsyncClient | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        configured = settings.qwen_api_key.get_secret_value() if settings.qwen_api_key else ""
+        self.api_key = configured if api_key is None else api_key
+        self.url = f"{(base_url or settings.qwen_base_url).rstrip('/')}/chat/completions"
+        self.client = client
+        self.timeout = timeout
+
+    async def chat_json(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        model: str,
+        temperature: float = 0.0,
+        response_format: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], LLMUsage]:
+        started = time.perf_counter()
+        payload = {
+            "model": model,
+            "messages": list(messages),
+            "temperature": temperature,
+            "enable_thinking": False,
+            "response_format": response_format or {"type": "json_object"},
+            "stream": False,
+        }
+        body = await self._post(payload)
+        content = _message_text(body["choices"][0]["message"].get("content", ""))
+        parsed = _extract_json(content)
+        usage = _usage(body.get("usage", {}), started)
+        return parsed, usage
+
+    async def chat_stream(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        model: str,
+        temperature: float = 0.2,
+    ) -> AsyncIterator[StreamChunk]:
+        self._require_key()
+        payload = {
+            "model": model,
+            "messages": list(messages),
+            "temperature": temperature,
+            "enable_thinking": False,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        started = time.perf_counter()
+        last_usage: dict[str, Any] = {}
+        if self.client is not None:
+            context = self.client.stream("POST", self.url, headers=headers, json=payload, timeout=self.timeout)
+        else:
+            owned = httpx.AsyncClient(trust_env=False, timeout=self.timeout)
+            context = owned.stream("POST", self.url, headers=headers, json=payload)
+        try:
+            async with context as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    item = json.loads(data)
+                    if item.get("usage"):
+                        last_usage = item["usage"]
+                    choices = item.get("choices") or []
+                    if choices:
+                        delta = _message_text(choices[0].get("delta", {}).get("content", ""))
+                        if delta:
+                            yield StreamChunk(delta=delta)
+        finally:
+            if self.client is None:
+                await owned.aclose()
+        yield StreamChunk(usage=_usage(last_usage, started), done=True)
+
+    async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_key()
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        if self.client is not None:
+            response = await self.client.post(self.url, headers=headers, json=payload, timeout=self.timeout)
+        else:
+            async with httpx.AsyncClient(trust_env=False, timeout=self.timeout) as client:
+                response = await client.post(self.url, headers=headers, json=payload)
+        if response.is_error:
+            detail = response.text[:500]
+            raise httpx.HTTPStatusError(
+                f"{response.status_code} from LLM endpoint: {detail}",
+                request=response.request,
+                response=response,
+            )
+        return response.json()
+
+    def _require_key(self) -> None:
+        if not self.api_key:
+            raise RuntimeError("QWEN_API_KEY is required for LLM calls")
+
+
+def _message_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in value)
+    return str(value or "")
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    candidate = text.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL | re.IGNORECASE)
+    if fence:
+        candidate = fence.group(1).strip()
+    try:
+        result = json.loads(candidate)
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        positions = [index for index, char in enumerate(candidate) if char == "{"]
+        for position in positions:
+            try:
+                result, _ = decoder.raw_decode(candidate[position:])
+                break
+            except json.JSONDecodeError:
+                continue
+        else:
+            raise ValueError("LLM response did not contain a JSON object")
+    if not isinstance(result, dict):
+        raise ValueError("LLM JSON response must be an object")
+    return result
+
+
+def _usage(payload: dict[str, Any], started: float) -> LLMUsage:
+    details = payload.get("prompt_tokens_details") or {}
+    return LLMUsage(
+        prompt_tokens=int(payload.get("prompt_tokens", 0) or 0),
+        completion_tokens=int(payload.get("completion_tokens", 0) or 0),
+        cached_tokens=int(details.get("cached_tokens", payload.get("cached_tokens", 0)) or 0),
+        latency_ms=round((time.perf_counter() - started) * 1000),
+    )

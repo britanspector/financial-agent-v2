@@ -42,7 +42,8 @@ include = ["app*"]
 testpaths = ["tests"]
 norecursedirs = ["pytest-cache-files-*", ".seed-fixture-*"]
 asyncio_mode = "auto"
-addopts = "-ra --strict-markers -m 'not live'"
+addopts = "-ra --strict-markers -m 'not live' -p no:cacheprovider"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "live: tests that call real external LLM or market APIs",
     "integration: tests requiring a running PostgreSQL instance",

@@ -52,3 +52,12 @@ async def get_portfolio_positions(session: AsyncSession, client_id: str, limit: 
 
 async def get_portfolio_analytics(session: AsyncSession, client_id: str, limit: int = 100, offset: int = 0) -> DataResponse:
     return await _rows(session, "report_metrics", client_id, limit=limit, offset=offset, date_column="report_date")
+
+
+class ClientDataService:
+    """Injectable facade used by the agent tool catalog."""
+
+    get_customer_context = staticmethod(get_customer_context)
+    get_margin_account = staticmethod(get_margin_account)
+    get_portfolio_positions = staticmethod(get_portfolio_positions)
+    get_portfolio_analytics = staticmethod(get_portfolio_analytics)

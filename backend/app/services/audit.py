@@ -10,3 +10,7 @@ async def record_audit(session: AsyncSession, actor_user_id: int | None, action:
     session.add(row)
     await session.flush()
     return row
+
+
+class AuditService:
+    record = staticmethod(record_audit)

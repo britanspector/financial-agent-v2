@@ -15,15 +15,18 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 480
     qwen_api_key: SecretStr | None = None
     qwen_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    qwen_planner_model: str = "qwen3.8-max-0902"
+    qwen_writer_model: str = "qwen3.8-max-0902"
+    qwen_fast_model: str = "qwen3.8-max-0902"
     qwen_embedding_model: str = "qwen3.7-text-embedding-flash"
-    qwen_embedding_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    qwen_embedding_base_url: str = "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
     qwen_embedding_dimension: int = 1024
     qwen_reranker_model: str = "qwen3.7-text-rerank"
     qwen_reranker_base_url: str = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
     tushare_token: SecretStr | None = None
     tushare_base_url: str = "https://api.tushare.pro"
     knowledge_manifest_path: str = "data/knowledge/manifest.json"
-    knowledge_index_path: str = "data/knowledge_embeddings/index.npz"
+    knowledge_index_path: str = "data/knowledge/index/embeddings.npz"
 
     model_config = SettingsConfigDict(env_file=ROOT_DIR / ".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False)
 

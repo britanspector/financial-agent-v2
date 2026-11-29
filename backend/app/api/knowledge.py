@@ -10,4 +10,5 @@ service = KnowledgeService()
 
 @router.post("/search")
 async def search(request: KnowledgeSearch, user=Depends(require_policy("read:knowledge"))):
-    return {"results": service.search(request.query, request.top_k, request.source_type), "mode": "bm25"}
+    response = await service.asearch(request.query, request.top_k, request.source_type, request.mode)
+    return response

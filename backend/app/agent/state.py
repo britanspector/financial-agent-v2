@@ -1,0 +1,51 @@
+"""Typed state and structured LLM contracts for the main graph."""
+
+from __future__ import annotations
+
+from typing import Any, Literal, TypedDict
+
+from pydantic import BaseModel, Field
+
+
+class PlannedTask(BaseModel):
+    task_id: str = Field(min_length=1, max_length=100)
+    tool_name: str = Field(min_length=1, max_length=100)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    dependencies: list[str] = Field(default_factory=list)
+
+
+class PlannerOutput(BaseModel):
+    extracted_entities: dict[str, Any] = Field(default_factory=dict)
+    decision: Literal["execute", "clarify", "no_tool"]
+    direct_reply: str | None = None
+    tasks: list[PlannedTask] = Field(default_factory=list)
+
+
+class EvidenceGateOutput(BaseModel):
+    decision: Literal["SUFFICIENT", "NEED_REPLAN", "NEED_CLARIFY"]
+    reason: str
+    missing_evidence: list[str] = Field(default_factory=list)
+
+
+class AgentState(TypedDict, total=False):
+    session_id: int
+    message: str
+    retrieval_mode: Literal["auto", "hybrid", "bm25"]
+    user: dict[str, Any]
+    current_date: str
+    recent_turns: list[dict[str, Any]]
+    plan: dict[str, Any]
+    validated_tasks: list[dict[str, Any]]
+    validator_feedback: str | None
+    replan_feedback: str | None
+    repair_count: int
+    replan_count: int
+    validation_route: str
+    task_results: dict[str, dict[str, Any]]
+    evidence_gate: dict[str, Any]
+    evidence_route: str
+    evidence_map: dict[str, Any]
+    answer: str
+    usage: dict[str, Any]
+    trace: list[dict[str, Any]]
+    guard_flags: list[dict[str, Any]]
