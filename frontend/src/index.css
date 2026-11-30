@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+:root {
+  font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  color: #0f172a;
+  background: #f8fafc;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { min-height: 100%; }
+body { margin: 0; min-width: 320px; }
+button, input, textarea, select { font: inherit; }
+
+* { scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 999px; background: #cbd5e1; background-clip: padding-box; }
+*::-webkit-scrollbar-thumb:hover { background-color: #94a3b8; }
+
+.financial-markdown { color: #334155; font-size: 0.9375rem; line-height: 1.75; }
+.financial-markdown > :first-child { margin-top: 0; }
+.financial-markdown > :last-child { margin-bottom: 0; }
+.financial-markdown h1, .financial-markdown h2, .financial-markdown h3 { color: #0f172a; font-weight: 650; line-height: 1.35; margin: 1.4em 0 0.6em; }
+.financial-markdown h1 { font-size: 1.3rem; }
+.financial-markdown h2 { font-size: 1.12rem; padding-bottom: 0.35rem; border-bottom: 1px solid #e2e8f0; }
+.financial-markdown h3 { font-size: 1rem; }
+.financial-markdown p, .financial-markdown ul, .financial-markdown ol, .financial-markdown blockquote { margin: 0.75em 0; }
+.financial-markdown ul, .financial-markdown ol { padding-left: 1.4rem; }
+.financial-markdown li { margin: 0.25rem 0; }
+.financial-markdown strong { color: #0f172a; font-weight: 650; }
+.financial-markdown blockquote { border-left: 3px solid #0f766e; background: #f0fdfa; padding: 0.65rem 0.9rem; color: #475569; }
+.financial-markdown code { border-radius: 0.3rem; background: #f1f5f9; padding: 0.1rem 0.3rem; color: #0f766e; font-size: 0.86em; }
+.financial-markdown pre { overflow-x: auto; border-radius: 0.65rem; background: #0f172a; padding: 0.9rem; color: #e2e8f0; }
+.financial-markdown pre code { background: transparent; padding: 0; color: inherit; }
+.financial-markdown table { width: 100%; border-collapse: separate; border-spacing: 0; margin: 1rem 0; overflow: hidden; border: 1px solid #dbe3ec; border-radius: 0.65rem; font-variant-numeric: tabular-nums; }
+.financial-markdown th { background: #f1f5f9; color: #334155; font-weight: 650; text-align: left; }
+.financial-markdown th, .financial-markdown td { border-bottom: 1px solid #e2e8f0; padding: 0.58rem 0.7rem; vertical-align: top; }
+.financial-markdown tr:last-child td { border-bottom: 0; }
+.financial-markdown tbody tr:hover { background: #f8fafc; }
+
+@keyframes soft-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.animate-soft-pulse { animation: soft-pulse 1.4s ease-in-out infinite; }

@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -88,13 +89,20 @@ class FinancialAgentGraph:
 
     def _node(self, name: str, function: Callable[[AgentState], Awaitable[dict[str, Any]]]):
         async def wrapped(state: AgentState) -> dict[str, Any]:
+            started = time.perf_counter()
             await self._emit("node_start", name, {})
             try:
                 result = await function(state)
             except Exception as exc:
-                await self._emit("node_end", name, {"error": str(exc)})
+                duration_ms = round((time.perf_counter() - started) * 1000)
+                msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                await self._emit("node_end", name, {"duration_ms": duration_ms, "error": msg})
                 raise
-            await self._emit("node_end", name, {})
+            duration_ms = round((time.perf_counter() - started) * 1000)
+            summary = _summarize_node(name, result)
+            if isinstance(result.get("trace"), list) and result["trace"]:
+                result["trace"][-1] = {**result["trace"][-1], "duration_ms": duration_ms, **summary}
+            await self._emit("node_end", name, {"duration_ms": duration_ms, **summary})
             return result
 
         return wrapped
@@ -550,6 +558,31 @@ def _usage(state: AgentState) -> LLMUsage:
 def _updates(state: AgentState, node: str, **values: Any) -> dict[str, Any]:
     trace = [*state.get("trace", []), {"node": node}]
     return {**values, "trace": trace}
+
+
+def _summarize_node(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    if name == "planner" and isinstance(result.get("plan"), dict):
+        plan = result["plan"]
+        tools = [t.get("tool_name") for t in plan.get("tasks", []) if isinstance(t, dict)]
+        return {"decision": plan.get("decision"), "tools": tools}
+    if name == "validator":
+        tasks = result.get("validated_tasks", [])
+        blocked = [t.get("tool_name") for t in tasks if isinstance(t, dict) and t.get("status") != "ready"]
+        return {"route": result.get("validation_route"), "ready_count": len(tasks) - len(blocked), "blocked_tools": blocked}
+    if name == "executor" and isinstance(result.get("task_results"), dict):
+        items = list(result["task_results"].values())
+        ok = sum(1 for i in items if i.get("status") == "success")
+        blocked = sum(1 for i in items if i.get("status") in {"blocked_requires_approval", "forbidden"})
+        failed = sum(1 for i in items if i.get("status") == "error")
+        return {"total": len(items), "success": ok, "blocked": blocked, "failed": failed}
+    if name == "evidence_gate" and isinstance(result.get("evidence_gate"), dict):
+        gate = result["evidence_gate"]
+        return {"decision": gate.get("decision"), "route": result.get("evidence_route")}
+    if name == "writer":
+        return {"evidence_count": len(result.get("evidence_map", {})), "chars": len(result.get("answer", ""))}
+    if name == "post_guard":
+        return {"guard_flags": len(result.get("guard_flags", []))}
+    return {}
 
 
 def _acyclic(tasks: list[Any]) -> bool:

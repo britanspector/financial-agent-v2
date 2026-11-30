@@ -16,6 +16,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.pytest-tmp*/
 pytest-cache-files-*/
 .pip-tmp/
 .mypy_cache/
