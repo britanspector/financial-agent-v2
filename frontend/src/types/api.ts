@@ -3,6 +3,8 @@ export type RetrievalMode = "auto" | "hybrid" | "bm25";
 export type PolicyDecision = "ALLOW" | "REQUIRE_APPROVAL" | "DENY" | "APPROVED" | "REJECTED";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 export type ApprovalType = "privilege_escalation" | "risk_action";
+export type MemoryCategory = "preference" | "watched_entity" | "domain_constraint" | "risk_note";
+export type TraceCategory = "context" | "llm" | "control" | "tool" | "hitl";
 export type ToolName =
   | "get_customer_context"
   | "get_margin_account"
@@ -22,6 +24,79 @@ export interface TokenResponse { access_token: string; token_type: string; user:
 export interface Session { id: number; title: string; created_at: string; updated_at: string }
 export interface Usage { prompt_tokens: number; completion_tokens: number; cached_tokens: number; latency_ms: number }
 
+export interface UserMemoryItem {
+  id: number;
+  user_id: number;
+  category: MemoryCategory;
+  content: string;
+  source_session_id: number | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+export interface MemoryCreatePayload { category: MemoryCategory; content: string }
+export interface MemoryUpdatePayload { category?: MemoryCategory; content?: string; is_active?: boolean }
+
+export interface LLMCallRecord {
+  call_index: number;
+  stage: string;
+  stage_label: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_hit_rate: number;
+  latency_ms: number;
+}
+
+export interface ContextLayerTokens {
+  system_and_tools: number;
+  long_term_memory: number;
+  stable_summary: number;
+  retrieved_history: number;
+  recent_turns: number;
+  [key: string]: number;
+}
+export interface ContextMetrics {
+  strategy: string;
+  budget_tokens: number;
+  original_history_tokens: number;
+  selected_history_tokens: number;
+  compression_ratio: number;
+  total_history_turns: number;
+  recent_turns_kept: number;
+  aged_out_turns: number;
+  summary_facts_count: number;
+  summary_cache_hit: boolean;
+  retrieved_history_hits: number;
+  long_term_memory_count: number;
+  layer_tokens: ContextLayerTokens;
+}
+
+export interface TraceEdge { from: string; to: string; label: string | null }
+export interface TraceStep {
+  step_index: number;
+  node: string;
+  category: TraceCategory;
+  duration_ms: number;
+  summary: Record<string, JsonValue>;
+  error?: string;
+  decision?: string;
+  route?: string;
+  tools?: string[];
+  ready_count?: number;
+  blocked_tools?: string[];
+  total?: number;
+  success?: number;
+  blocked?: number;
+  failed?: number;
+  evidence_count?: number;
+  chars?: number;
+  guard_flags?: number;
+  status?: string;
+  [key: string]: JsonValue | Record<string, JsonValue> | undefined;
+}
+
 export interface GuardFlag {
   type: string;
   ids?: string[];
@@ -30,7 +105,10 @@ export interface GuardFlag {
 
 export interface TraceNode {
   node: string;
+  step_index?: number;
+  category?: TraceCategory;
   duration_ms?: number;
+  summary?: Record<string, JsonValue>;
   error?: string;
   decision?: string;
   route?: string;
@@ -113,9 +191,12 @@ export interface ApprovalDecisionResponse {
   message_id: number | null;
   answer: string;
   evidence: EvidenceMap;
-  trace: TraceNode[];
+  trace: TraceStep[];
   usage: Partial<Usage>;
   guard_flags: GuardFlag[];
+  llm_calls: LLMCallRecord[];
+  context_metrics: ContextMetrics;
+  trace_edges: TraceEdge[];
 }
 
 export interface RiskAlertTicketItem {
@@ -137,6 +218,9 @@ export interface MessageMetadata {
   trace?: TraceNode[];
   usage?: Partial<Usage>;
   guard_flags?: GuardFlag[];
+  llm_calls?: LLMCallRecord[];
+  context_metrics?: ContextMetrics;
+  trace_edges?: TraceEdge[];
   status?: "completed" | "pending_approval";
   approval_id?: number;
   approval?: PendingApprovalPayload & { status: ApprovalStatus };
@@ -150,9 +234,12 @@ export interface ChatResponse {
   message_id: number;
   answer: string;
   evidence: EvidenceMap;
-  trace: TraceNode[];
+  trace: TraceStep[];
   usage: Usage;
   guard_flags: GuardFlag[];
+  llm_calls: LLMCallRecord[];
+  context_metrics: ContextMetrics;
+  trace_edges: TraceEdge[];
   status: "completed" | "pending_approval";
   pending_approval: PendingApprovalPayload | null;
 }
@@ -181,8 +268,13 @@ export interface DoneEvent {
   session_id: number;
   message_id: number;
   answer?: string;
+  evidence?: EvidenceMap;
+  trace?: TraceStep[];
   usage?: Partial<Usage>;
   guard_flags?: GuardFlag[];
+  llm_calls?: LLMCallRecord[];
+  context_metrics?: ContextMetrics;
+  trace_edges?: TraceEdge[];
   status: "completed" | "pending_approval";
 }
 export interface ErrorEvent { type: "error"; message: string }

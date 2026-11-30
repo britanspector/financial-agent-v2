@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Braces, Database, X } from "lucide-react";
+import { Database, X } from "lucide-react";
+import { BudgetLatencyPanel } from "@/components/BudgetLatencyPanel";
+import { TraceGraphPanel } from "@/components/TraceGraphPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { formatEvidenceBusinessSummary } from "@/lib/formatters";
@@ -42,18 +44,15 @@ export function InspectorDrawer({ isDeveloperMode }: { isDeveloperMode: boolean 
   }, [activeTab, activeEvidenceId, selected?.id]);
 
   return (
-    <aside className="flex min-h-0 w-[390px] shrink-0 flex-col border-l border-slate-200 bg-slate-50">
+    <aside className={cn("flex min-h-0 shrink-0 flex-col border-l border-slate-200 bg-slate-50", isDeveloperMode ? "w-[460px] xl:w-[500px]" : "w-[380px]")}>
       <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3"><div><h2 className="text-sm font-semibold text-slate-800">{isDeveloperMode ? "Inspector" : "证据溯源"}</h2><p className="text-xs text-slate-400">{isDeveloperMode ? "业务证据与运行观测" : "查看结论所依据的业务数据与规则"}</p></div><Button variant="ghost" size="icon" aria-label="关闭检查器" onClick={() => setDrawer(false)}><X className="size-4" /></Button></div>
-      {isDeveloperMode && <div className="grid grid-cols-2 border-b border-slate-200 bg-white px-2 pt-1">{([{ id: "evidence", label: "证据溯源" }, { id: "trace", label: "Trace 观测" }] as const).map((tab) => <button key={tab.id} type="button" onClick={() => setDrawer(true, tab.id)} className={cn("border-b-2 px-2 py-2.5 text-xs font-medium transition", activeTab === tab.id ? "border-teal-600 text-teal-700" : "border-transparent text-slate-500 hover:text-slate-800")}>{tab.label}</button>)}</div>}
+      {isDeveloperMode && <div className="grid grid-cols-3 border-b border-slate-200 bg-white px-2 pt-1">{([{ id: "evidence", label: "证据溯源" }, { id: "graph", label: "执行状态图" }, { id: "budget", label: "预算与耗时分析" }] as const).map((tab) => <button key={tab.id} type="button" onClick={() => setDrawer(true, tab.id)} className={cn("border-b-2 px-1 py-2.5 text-xs font-medium transition", activeTab === tab.id ? "border-teal-600 text-teal-700" : "border-transparent text-slate-500 hover:text-slate-800")}>{tab.label}</button>)}</div>}
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {activeTab === "evidence" && <div className="space-y-3"><div className="mb-4 flex items-center justify-between"><p className="text-xs text-slate-500">{selected ? `消息 #${selected.id}` : "尚未选择回答"}</p><Badge>{evidence.length} 条证据</Badge></div>
           {evidence.length ? evidence.map(([id, item]) => <EvidenceCard key={id} id={id} evidence={item} active={activeEvidenceId === id} isDeveloperMode={isDeveloperMode} />) : <div className="rounded-xl border border-dashed border-slate-300 px-5 py-10 text-center text-sm text-slate-400"><Database className="mx-auto mb-2 size-6" />选择一条已完成的回答查看证据</div>}
         </div>}
-        {activeTab === "trace" && isDeveloperMode && <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-2">{[["Prompt", metadata?.usage?.prompt_tokens], ["Completion", metadata?.usage?.completion_tokens], ["Cached", metadata?.usage?.cached_tokens], ["Latency", metadata?.usage?.latency_ms !== undefined ? `${metadata.usage.latency_ms} ms` : undefined]].map(([label, value]) => <div key={String(label)} className="rounded-lg border border-slate-200 bg-white p-3"><p className="text-xs text-slate-400">{label}</p><p className="mt-1 font-mono text-sm font-semibold text-slate-700">{String(value ?? "-")}</p></div>)}</div>
-          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white"><table className="w-full text-left text-xs"><thead className="bg-slate-100 text-slate-500"><tr><th className="px-3 py-2 font-medium">节点</th><th className="px-3 py-2 font-medium">耗时</th><th className="px-3 py-2 font-medium">摘要</th></tr></thead><tbody className="divide-y divide-slate-100">{(metadata?.trace ?? []).map((node, index) => <tr key={`${node.node}-${index}`}><td className="px-3 py-2.5 font-medium text-slate-700">{node.node}</td><td className="px-3 py-2.5 font-mono text-slate-500">{node.duration_ms ?? "-"} ms</td><td className="max-w-[145px] truncate px-3 py-2.5 text-slate-500" title={JSON.stringify(node)}>{node.decision ?? node.route ?? (node.error ? "error" : "done")}</td></tr>)}{!metadata?.trace?.length && <tr><td colSpan={3} className="px-3 py-8 text-center text-slate-400">暂无 Trace 数据</td></tr>}</tbody></table></div>
-          <div className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-2 flex items-center gap-2 text-sm font-semibold text-slate-700"><Braces className="size-4" />Guard Flags</h3>{metadata?.guard_flags?.length ? <pre className="overflow-auto text-xs text-amber-700">{JSON.stringify(metadata.guard_flags, null, 2)}</pre> : <p className="text-sm text-emerald-700">未触发合规红线</p>}</div>
-        </div>}
+        {activeTab === "graph" && isDeveloperMode && <TraceGraphPanel metadata={metadata} />}
+        {activeTab === "budget" && isDeveloperMode && <BudgetLatencyPanel metadata={metadata} />}
       </div>
     </aside>
   );

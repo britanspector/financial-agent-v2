@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Bot, Database, FileCheck2, Send, ShieldCheck, Square, TicketCheck, TriangleAlert, UserRound } from "lucide-react";
+import { Bot, Database, FileCheck2, Gauge, GitBranch, Send, ShieldCheck, Square, TicketCheck, TriangleAlert, UserRound } from "lucide-react";
+import { aggregateLlmTokens } from "@/lib/telemetry";
 import { AgentTimeline } from "@/components/AgentTimeline";
 import { ApprovalInlineCard } from "@/components/ApprovalInlineCard";
 import { MessageContent } from "@/components/MessageContent";
@@ -49,6 +50,10 @@ export function ChatPanel({ isDeveloperMode, onNavigate, onSwitchToCompliance, o
               const metadata = message.metadata_json;
               const evidenceCount = Object.keys(metadata.evidence ?? {}).length;
               const flags = metadata.guard_flags ?? [];
+              const callTokens = aggregateLlmTokens(metadata.llm_calls ?? []);
+              const cacheRate = metadata.llm_calls?.length
+                ? callTokens.overallCacheHitRate
+                : metadata.usage?.prompt_tokens ? (metadata.usage.cached_tokens ?? 0) / metadata.usage.prompt_tokens : 0;
               const approval = metadata.status === "pending_approval" ? metadata.approval : undefined;
               const trace = approval && !(metadata.trace ?? []).some((node) => node.node === "human_approval")
                 ? [...(metadata.trace ?? []), { node: "human_approval" }]
@@ -62,8 +67,10 @@ export function ChatPanel({ isDeveloperMode, onNavigate, onSwitchToCompliance, o
                   {approval && <ApprovalInlineCard approval={approval} onNavigate={onNavigate} onSwitchToCompliance={onSwitchToCompliance} onApprovalChanged={onApprovalChanged} />}
                   {assistant && trace && trace.length > 0 && <div className="mt-2"><AgentTimeline nodes={trace} defaultOpen={false} isDeveloperMode={isDeveloperMode} /></div>}
                   {assistant && !approval && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                    {isDeveloperMode && metadata.usage && <Badge>Prompt {metadata.usage.prompt_tokens ?? 0} / Completion {metadata.usage.completion_tokens ?? 0} / Cached {metadata.usage.cached_tokens ?? 0} · {metadata.usage.latency_ms ?? 0} ms</Badge>}
+                    {isDeveloperMode && metadata.usage && <Badge>输入 {(metadata.usage.prompt_tokens ?? 0).toLocaleString("zh-CN")} tokens · 输出 {(metadata.usage.completion_tokens ?? 0).toLocaleString("zh-CN")} tokens · Cache {(cacheRate * 100).toFixed(1)}%</Badge>}
                     <button type="button" onClick={() => useChatStore.getState().inspectMessage(message.id, "evidence")} className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-600 hover:border-teal-300 hover:text-teal-700"><Database className="size-3" />证据来源 ({evidenceCount})</button>
+                    {isDeveloperMode && <button type="button" onClick={() => useChatStore.getState().inspectMessage(message.id, "graph")} className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-700"><GitBranch className="size-3" />状态图</button>}
+                    {isDeveloperMode && <button type="button" onClick={() => useChatStore.getState().inspectMessage(message.id, "budget")} className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-700"><Gauge className="size-3" />预算分析</button>}
                     <Badge variant={flags.length ? "warning" : "success"}>{flags.length ? <><TriangleAlert className="mr-1 size-3" />{isDeveloperMode ? `合规护栏：${flags.map((flag) => flag.type).join("、")}` : "发现合规提示"}</> : <><ShieldCheck className="mr-1 size-3" />{isDeveloperMode ? "合规护栏通过" : "合规核查通过"}</>}</Badge>
                   </div>}
                 </div>

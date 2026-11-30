@@ -3,7 +3,7 @@ import { apiFetch } from "@/api/client";
 import { streamChat } from "@/api/sse";
 import type { ChatMessage, EvidenceMap, PendingApprovalPayload, RetrievalMode, Session, TraceNode } from "@/types/api";
 
-export type DrawerTab = "evidence" | "trace";
+export type DrawerTab = "evidence" | "graph" | "budget";
 export interface LiveNode extends TraceNode { status: "running" | "done" | "error" }
 
 interface ChatState {
@@ -117,10 +117,34 @@ export const useChatStore = create<ChatState>((set, get) => ({
             created_at: new Date().toISOString(),
           };
           set((state) => ({ messages: [...state.messages, assistant], streamingAnswer: "" }));
-        } else if (event.type === "done" && event.status !== "pending_approval" && !pendingApproval) {
+        } else if (event.type === "done" && event.status === "pending_approval") {
+          set((state) => ({ messages: state.messages.map((item) => item.id === event.message_id ? {
+            ...item,
+            content: event.answer ?? item.content,
+            metadata_json: {
+              ...item.metadata_json,
+              evidence: event.evidence ?? evidence,
+              trace: event.trace ?? item.metadata_json.trace,
+              usage: event.usage,
+              guard_flags: event.guard_flags,
+              llm_calls: event.llm_calls ?? [],
+              context_metrics: event.context_metrics,
+              trace_edges: event.trace_edges ?? [],
+            },
+          } : item) }));
+        } else if (event.type === "done" && !pendingApproval) {
           const assistant: ChatMessage = {
             id: event.message_id, role: "assistant", content: event.answer ?? get().streamingAnswer,
-            metadata_json: { status: "completed", evidence, trace: get().liveNodes.map(({ status: _status, ...node }) => node), usage: event.usage, guard_flags: event.guard_flags },
+            metadata_json: {
+              status: "completed",
+              evidence: event.evidence ?? evidence,
+              trace: event.trace ?? get().liveNodes.map(({ status: _status, ...node }) => node),
+              usage: event.usage,
+              guard_flags: event.guard_flags,
+              llm_calls: event.llm_calls ?? [],
+              context_metrics: event.context_metrics,
+              trace_edges: event.trace_edges ?? [],
+            },
             created_at: new Date().toISOString(),
           };
           set((state) => ({ messages: [...state.messages, assistant], streamingAnswer: "" }));

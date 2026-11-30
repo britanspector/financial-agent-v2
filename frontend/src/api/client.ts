@@ -1,5 +1,5 @@
 import { useAuthStore } from "@/stores/useAuthStore";
-import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, RiskAlertTicketItem } from "@/types/api";
+import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, UserMemoryItem } from "@/types/api";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -38,3 +38,15 @@ export function decideApproval(id: number, payload: ApprovalDecisionRequest): Pr
   return apiFetch<ApprovalDecisionResponse>(`/api/approvals/${id}/decide`, { method: "POST", body: JSON.stringify(payload) });
 }
 export function listRiskTickets(): Promise<RiskAlertTicketItem[]> { return apiFetch<RiskAlertTicketItem[]>("/api/risk-tickets"); }
+export function listMemories(category?: MemoryCategory): Promise<UserMemoryItem[]> {
+  return apiFetch<UserMemoryItem[]>(`/api/memories${category ? `?category=${encodeURIComponent(category)}` : ""}`);
+}
+export function createMemory(payload: MemoryCreatePayload): Promise<UserMemoryItem> {
+  return apiFetch<UserMemoryItem>("/api/memories", { method: "POST", body: JSON.stringify(payload) });
+}
+export function updateMemory(id: number, payload: MemoryUpdatePayload): Promise<UserMemoryItem> {
+  return apiFetch<UserMemoryItem>(`/api/memories/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+}
+export function deleteMemory(id: number): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(`/api/memories/${id}`, { method: "DELETE" });
+}

@@ -10,11 +10,12 @@ import { cn } from "@/lib/utils";
 import { ApprovalsPage } from "@/pages/ApprovalsPage";
 import { AuditLogPage } from "@/pages/AuditLogPage";
 import { RiskTicketsPage } from "@/pages/RiskTicketsPage";
+import { MemoriesPage } from "@/pages/MemoriesPage";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useChatStore } from "@/stores/useChatStore";
 import type { RetrievalMode } from "@/types/api";
 
-type WorkspaceView = "chat" | "approvals" | "audit" | "risk";
+type WorkspaceView = "chat" | "memories" | "approvals" | "audit" | "risk";
 const demoCredentials = { advisor1: "Advisor123!", compliance1: "Compliance123!", admin1: "Admin123!" } as const;
 
 export function WorkbenchPage() {
@@ -47,8 +48,8 @@ export function WorkbenchPage() {
   if (!user) return null;
   const rolePill = user.role === "advisor" ? "投资顾问 · 名下 syn-user-0001~0020" : user.role === "compliance" ? "合规审计员 · 全业务审查" : "系统管理员 / 开发者";
   const nav: Array<{ id: WorkspaceView; label: string; count?: number }> = user.role === "advisor"
-    ? [{ id: "chat", label: "智能对话" }, { id: "approvals", label: "我的审批" }]
-    : [{ id: "chat", label: "智能对话" }, { id: "approvals", label: "审批中心", count: pendingCount }, { id: "audit", label: "业务审计日志" }, { id: "risk", label: "风险工单" }];
+    ? [{ id: "chat", label: "智能对话" }, { id: "memories", label: "长期记忆" }, { id: "approvals", label: "我的审批" }]
+    : [{ id: "chat", label: "智能对话" }, { id: "memories", label: "长期记忆" }, { id: "approvals", label: "审批中心", count: pendingCount }, { id: "audit", label: "业务审计日志" }, { id: "risk", label: "风险工单" }];
 
   return <div className="flex h-screen min-h-[620px] flex-col overflow-hidden bg-slate-100">
     <header className="shrink-0 border-b border-slate-200 bg-white shadow-sm"><div className="flex min-h-16 flex-wrap items-center gap-3 px-4 py-2">
@@ -66,6 +67,7 @@ export function WorkbenchPage() {
     <main className="flex min-h-0 flex-1">
       {activeView === "chat" && <><SessionSidebar /><ChatPanel isDeveloperMode={isDeveloperMode} onNavigate={setActiveView} onSwitchToCompliance={() => switchRole("compliance1", true)} onApprovalChanged={refreshPending} />{drawerOpen && <InspectorDrawer isDeveloperMode={isDeveloperMode} />}</>}
       {activeView === "approvals" && <ApprovalsPage onPendingCount={setPendingCount} onSwitchToAdvisor={async (sessionId) => { await switchRole("advisor1", true); setActiveView("chat"); if (sessionId !== null) await useChatStore.getState().selectSession(sessionId); }} />}
+      {activeView === "memories" && <MemoriesPage />}
       {activeView === "audit" && user.role !== "advisor" && <AuditLogPage isDeveloperMode={isDeveloperMode} />}
       {activeView === "risk" && <RiskTicketsPage />}
     </main>
