@@ -63,16 +63,26 @@ def _graph(request: Request) -> FinancialAgentGraph:
 
 
 async def _save_assistant(session: AsyncSession, session_id: int, state: dict[str, Any]) -> ChatMessage:
+    interrupted = bool(state.get("interrupted"))
+    approval = state.get("interrupt_payload", {}) if interrupted else {}
+    approval = approval if isinstance(approval, dict) else {}
+    approval_id = approval.get("approval_id")
     metadata = {
         "evidence": state.get("evidence_map", {}),
         "trace": state.get("trace", []),
         "usage": state.get("usage", {}),
         "guard_flags": state.get("guard_flags", []),
+        "status": "pending_approval" if interrupted else "completed",
     }
+    if interrupted:
+        metadata.update(approval_id=approval_id, approval={**approval, "status": "pending"})
+    content = state.get("answer", "")
+    if interrupted:
+        content = f"该请求涉及受控操作，已提交合规审批（审批单 #{approval_id}），等待审批后将自动继续执行。"
     row = ChatMessage(
         session_id=session_id,
         role="assistant",
-        content=state.get("answer", ""),
+        content=content,
         metadata_json=metadata,
     )
     session.add(row)
@@ -88,24 +98,27 @@ async def chat(
     user: AppUser = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    chat_session, _ = await _prepare(payload, user, session)
+    chat_session, user_message = await _prepare(payload, user, session)
+    thread_id = f"session-{chat_session.id}-turn-{user_message.id}"
     state = await _graph(request).run(
         payload.message,
         session_id=chat_session.id,
         user=user,
         session=session,
         retrieval_mode=payload.retrieval_mode,
-        thread_id=f"session-{chat_session.id}",
+        thread_id=thread_id,
     )
     assistant = await _save_assistant(session, chat_session.id, state)
     return ChatResponse(
         session_id=chat_session.id,
         message_id=assistant.id,
-        answer=state.get("answer", ""),
+        answer=assistant.content,
         evidence=state.get("evidence_map", {}),
         trace=state.get("trace", []),
         usage=state.get("usage", {}),
         guard_flags=state.get("guard_flags", []),
+        status="pending_approval" if state.get("interrupted") else "completed",
+        pending_approval=state.get("interrupt_payload") if state.get("interrupted") else None,
     )
 
 
@@ -116,7 +129,8 @@ async def chat_stream(
     user: AppUser = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    chat_session, _ = await _prepare(payload, user, session)
+    chat_session, user_message = await _prepare(payload, user, session)
+    thread_id = f"session-{chat_session.id}-turn-{user_message.id}"
     graph = _graph(request)
 
     async def events():
@@ -136,11 +150,24 @@ async def chat_stream(
                     user=user,
                     session=session,
                     retrieval_mode=payload.retrieval_mode,
-                    thread_id=f"session-{chat_session.id}",
+                    thread_id=thread_id,
                     token_callback=token_callback,
                     event_callback=event_callback,
                 )
                 assistant = await _save_assistant(session, chat_session.id, state)
+                if state.get("interrupted"):
+                    interrupt_payload = state.get("interrupt_payload", {})
+                    await queue.put(("approval_required", {
+                        **interrupt_payload,
+                        "approval_id": interrupt_payload.get("approval_id"),
+                        "message_id": assistant.id,
+                    }))
+                    await queue.put(("done", {
+                        "session_id": chat_session.id,
+                        "message_id": assistant.id,
+                        "status": "pending_approval",
+                    }))
+                    return
                 await queue.put(("evidence", {"evidence": state.get("evidence_map", {})}))
                 await queue.put(("done", {
                     "session_id": chat_session.id,
@@ -148,6 +175,7 @@ async def chat_stream(
                     "answer": state.get("answer", ""),
                     "usage": state.get("usage", {}),
                     "guard_flags": state.get("guard_flags", []),
+                    "status": "completed",
                 }))
             except Exception as exc:
                 await session.rollback()

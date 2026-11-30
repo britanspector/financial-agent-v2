@@ -63,6 +63,65 @@ class ChatResponse(BaseModel):
     trace: list[dict[str, Any]]
     usage: dict[str, Any]
     guard_flags: list[dict[str, Any]]
+    status: Literal["completed", "pending_approval"] = "completed"
+    pending_approval: dict[str, Any] | None = None
+
+
+class ApprovalDecisionIn(BaseModel):
+    decision: Literal["approved", "rejected"]
+    decision_note: str | None = None
+    edited_arguments: dict[str, Any] | None = None
+
+
+class ApprovalOut(BaseModel):
+    id: int
+    requester_id: int
+    requester_username: str | None = None
+    requester_role: str | None = None
+    scope: str
+    client_id: str | None
+    reason: str
+    status: str
+    thread_id: str | None
+    session_id: int | None
+    approval_type: str
+    tool_name: str
+    arguments_json: dict[str, Any]
+    summary: str
+    approver_id: int | None
+    approver_username: str | None = None
+    decision_note: str | None
+    decided_at: datetime | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ApprovalDecisionResponse(BaseModel):
+    approval: ApprovalOut
+    session_id: int | None
+    message_id: int | None
+    answer: str
+    evidence: dict[str, Any]
+    trace: list[dict[str, Any]]
+    usage: dict[str, Any]
+    guard_flags: list[dict[str, Any]]
+
+
+class RiskAlertTicketOut(BaseModel):
+    id: int
+    ticket_no: str
+    client_id: str
+    alert_type: str
+    severity: str
+    title: str
+    detail: str
+    created_by_user_id: int
+    approval_request_id: int | None
+    status: str
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class MessageOut(BaseModel):

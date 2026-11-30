@@ -153,7 +153,7 @@ async def test_validator_schema_error_repairs_plan(db_context):
 
 
 @pytest.mark.asyncio
-async def test_rbac_partial_degradation_keeps_public_knowledge(db_context):
+async def test_rbac_rejection_degrades_to_public_knowledge(db_context):
     session, user, chat = db_context
     llm = FakeLLM([
         {
@@ -168,7 +168,15 @@ async def test_rbac_partial_degradation_keeps_public_knowledge(db_context):
     ])
     graph = FinancialAgentGraph(llm=llm, knowledge=FakeKnowledge(), checkpointer=MemorySaver())
     state = await graph.run("compare", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="rbac")
-    assert state["task_results"]["private"]["status"] == "blocked_requires_approval"
+    assert state["interrupted"] is True
+    approval_id = state["interrupt_payload"]["approval_id"]
+    state = await graph.resume(
+        "rbac",
+        {"approval_id": approval_id, "decision": "rejected", "decision_note": "out of scope"},
+        user=user,
+        session=session,
+    )
+    assert state["task_results"]["private"]["status"] == "rejected_by_approver"
     assert state["task_results"]["public"]["status"] == "success"
     assert any(item["kind"] == "rag_chunk" for item in state["evidence_map"].values())
 

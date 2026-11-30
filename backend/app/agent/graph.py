@@ -15,7 +15,9 @@ from typing import Any, Literal
 
 import httpx
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,7 +28,7 @@ from app.agent.state import AgentState, EvidenceGateOutput, PlannerOutput
 from app.agent.tools import STATIC_TOOL_SCHEMA_PROMPT, TOOL_SPEC_BY_NAME, ToolCatalog
 from app.core.config import settings
 from app.core.rbac import PolicyDecision, authorize
-from app.db.models import AppUser, ChatMessage
+from app.db.models import AppUser, ApprovalRequest, ChatMessage
 from app.services.audit import AuditService
 from app.services.knowledge import KnowledgeService
 from app.services.market_data import MarketDataService
@@ -65,6 +67,7 @@ class FinancialAgentGraph:
         builder.add_node("load_context", self._node("load_context", self._load_context))
         builder.add_node("planner", self._node("planner", self._planner))
         builder.add_node("validator", self._node("validator", self._validator))
+        builder.add_node("human_approval", self._node("human_approval", self._human_approval))
         builder.add_node("executor", self._node("executor", self._executor))
         builder.add_node("evidence_gate", self._node("evidence_gate", self._evidence_gate))
         builder.add_node("writer", self._node("writer", self._writer))
@@ -75,8 +78,9 @@ class FinancialAgentGraph:
         builder.add_conditional_edges(
             "validator",
             lambda state: state["validation_route"],
-            {"repair": "planner", "execute": "executor", "write": "writer"},
+            {"repair": "planner", "approval": "human_approval", "execute": "executor", "write": "writer"},
         )
+        builder.add_edge("human_approval", "executor")
         builder.add_edge("executor", "evidence_gate")
         builder.add_conditional_edges(
             "evidence_gate",
@@ -93,6 +97,8 @@ class FinancialAgentGraph:
             await self._emit("node_start", name, {})
             try:
                 result = await function(state)
+            except GraphInterrupt:
+                raise
             except Exception as exc:
                 duration_ms = round((time.perf_counter() - started) * 1000)
                 msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -125,6 +131,7 @@ class FinancialAgentGraph:
         event_callback: EventCallback | None = None,
     ) -> AgentState:
         initial: AgentState = {
+            "thread_id": thread_id or f"session-{session_id}",
             "session_id": session_id,
             "message": message,
             "retrieval_mode": retrieval_mode,
@@ -142,10 +149,31 @@ class FinancialAgentGraph:
         }
         token = _runtime.set(AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback))
         try:
-            return await self.graph.ainvoke(
+            result = await self.graph.ainvoke(
                 initial,
-                config={"configurable": {"thread_id": thread_id or f"session-{session_id}"}},
+                config={"configurable": {"thread_id": initial["thread_id"]}},
             )
+            return _with_interrupt_marker(result)
+        finally:
+            _runtime.reset(token)
+
+    async def resume(
+        self,
+        thread_id: str,
+        resume_payload: dict[str, Any],
+        *,
+        user: AppUser,
+        session: AsyncSession,
+        token_callback: TokenCallback | None = None,
+        event_callback: EventCallback | None = None,
+    ) -> AgentState:
+        token = _runtime.set(AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback))
+        try:
+            result = await self.graph.ainvoke(
+                Command(resume=resume_payload),
+                config={"configurable": {"thread_id": thread_id}},
+            )
+            return _with_interrupt_marker(result)
         finally:
             _runtime.reset(token)
 
@@ -266,7 +294,7 @@ class FinancialAgentGraph:
             )
             status = {
                 PolicyDecision.ALLOW: "ready",
-                PolicyDecision.REQUIRE_APPROVAL: "blocked_requires_approval",
+                PolicyDecision.REQUIRE_APPROVAL: "needs_approval",
                 PolicyDecision.DENY: "forbidden",
             }[policy.decision]
             validated.append({
@@ -274,6 +302,7 @@ class FinancialAgentGraph:
                 "tool_name": task.tool_name,
                 "arguments": arguments,
                 "dependencies": task.dependencies,
+                "scope": spec.scope,
                 "status": status,
                 "policy_reason": policy.reason,
             })
@@ -306,7 +335,112 @@ class FinancialAgentGraph:
                 repair_count=repair_count,
                 validation_route="write",
             )
-        return _updates(state, "validator", validated_tasks=validated, validation_route="execute")
+        route = "approval" if any(task["status"] == "needs_approval" for task in validated) else "execute"
+        return _updates(state, "validator", validated_tasks=validated, validation_route=route)
+
+    async def _human_approval(self, state: AgentState) -> dict[str, Any]:
+        runtime = _require_runtime()
+        approval_tasks = [
+            {
+                "task_id": task["task_id"],
+                "tool_name": task["tool_name"],
+                "arguments": task["arguments"],
+                "scope": task["scope"],
+                "client_id": task["arguments"].get("client_id"),
+                "reason": task.get("policy_reason"),
+            }
+            for task in state.get("validated_tasks", [])
+            if task.get("status") == "needs_approval"
+        ]
+        if not approval_tasks:
+            return _updates(state, "human_approval")
+
+        approval = (await runtime.session.execute(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.thread_id == state["thread_id"],
+                ApprovalRequest.status.in_(("pending", "approved", "rejected")),
+            )
+            .order_by(ApprovalRequest.id.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+        if approval is None:
+            approval_type = "risk_action" if any(task["reason"] == "risk_action" for task in approval_tasks) else "privilege_escalation"
+            client_ids = sorted({task["client_id"] for task in approval_tasks if task["client_id"]})
+            scopes = list(dict.fromkeys(task["scope"] for task in approval_tasks))
+            tool_names = list(dict.fromkeys(task["tool_name"] for task in approval_tasks))
+            summary = _approval_summary(approval_type, runtime.user, client_ids, tool_names)
+            approval = ApprovalRequest(
+                requester_id=runtime.user.id,
+                scope=",".join(scopes),
+                client_id=client_ids[0] if len(client_ids) == 1 else None,
+                reason=approval_type,
+                status="pending",
+                thread_id=state["thread_id"],
+                session_id=state["session_id"],
+                approval_type=approval_type,
+                tool_name=",".join(tool_names),
+                arguments_json={"tasks": approval_tasks},
+                summary=summary,
+            )
+            runtime.session.add(approval)
+            await runtime.session.flush()
+            await AuditService.record(
+                runtime.session,
+                runtime.user.id,
+                "approval_requested",
+                f"approval_request:{approval.id}",
+                PolicyDecision.REQUIRE_APPROVAL.value,
+                {
+                    "approval_id": approval.id,
+                    "approval_type": approval_type,
+                    "summary": summary,
+                    "tasks": approval_tasks,
+                    "thread_id": state["thread_id"],
+                    "session_id": state["session_id"],
+                },
+            )
+            await runtime.session.commit()
+
+        resume_payload = interrupt({
+            "approval_id": approval.id,
+            "approval_type": approval.approval_type,
+            "summary": approval.summary,
+            "client_id": approval.client_id,
+            "scope": approval.scope,
+            "tasks": approval_tasks,
+            "thread_id": approval.thread_id,
+            "session_id": state["session_id"],
+        })
+        if not isinstance(resume_payload, dict) or resume_payload.get("decision") not in {"approved", "rejected"}:
+            raise ValueError("Invalid approval resume payload")
+        if int(resume_payload.get("approval_id", approval.id)) != approval.id:
+            raise ValueError("Approval resume payload does not match the interrupted request")
+
+        decision = resume_payload["decision"]
+        decision_note = resume_payload.get("decision_note")
+        edited_arguments = resume_payload.get("edited_arguments")
+        validated_tasks: list[dict[str, Any]] = []
+        needs_approval = [task for task in state.get("validated_tasks", []) if task.get("status") == "needs_approval"]
+        for task in state.get("validated_tasks", []):
+            updated = dict(task)
+            if task.get("status") == "needs_approval":
+                if decision == "approved":
+                    edited = _edited_task_arguments(edited_arguments, task["task_id"], len(needs_approval))
+                    if edited is not None:
+                        updated["arguments"] = TOOL_SPEC_BY_NAME[task["tool_name"]].input_model.model_validate(edited).model_dump(mode="json")
+                    updated["status"] = "ready"
+                else:
+                    updated["status"] = "rejected_by_approver"
+                    updated["policy_reason"] = f"审批已驳回：{decision_note}" if decision_note else "审批已驳回"
+            validated_tasks.append(updated)
+        return _updates(
+            state,
+            "human_approval",
+            validated_tasks=validated_tasks,
+            pending_approval_id=approval.id,
+            approval_context={"approval_id": approval.id, "decision": decision, "decision_note": decision_note},
+        )
 
     async def _executor(self, state: AgentState) -> dict[str, Any]:
         runtime = _require_runtime()
@@ -363,12 +497,16 @@ class FinancialAgentGraph:
         transient = (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)
         for attempt in range(3):
             try:
-                data = await self.tools.execute(
-                    task["tool_name"],
-                    task["arguments"],
-                    session=session,
-                    retrieval_mode=state.get("retrieval_mode", "auto"),
-                )
+                kwargs: dict[str, Any] = {
+                    "session": session,
+                    "retrieval_mode": state.get("retrieval_mode", "auto"),
+                }
+                if task["tool_name"] == "create_risk_alert_ticket":
+                    kwargs.update(
+                        actor_user_id=_require_runtime().user.id,
+                        approval_request_id=state.get("approval_context", {}).get("approval_id"),
+                    )
+                data = await self.tools.execute(task["tool_name"], task["arguments"], **kwargs)
                 return {
                     "task_id": task["task_id"],
                     "tool_name": task["tool_name"],
@@ -397,7 +535,10 @@ class FinancialAgentGraph:
     async def _evidence_gate(self, state: AgentState) -> dict[str, Any]:
         results = list(state.get("task_results", {}).values())
         successful = [item for item in results if item.get("status") == "success"]
-        blocked = [item for item in results if item.get("status") in {"blocked_requires_approval", "forbidden", "skipped_dependency"}]
+        blocked = [
+            item for item in results
+            if item.get("status") in {"needs_approval", "rejected_by_approver", "forbidden", "skipped_dependency"}
+        ]
         if not successful:
             reason = "All planned tasks were blocked or no evidence was collected." if blocked else "No tool evidence was collected."
             gate = EvidenceGateOutput(decision="NEED_CLARIFY", reason=reason, missing_evidence=[])
@@ -560,6 +701,50 @@ def _updates(state: AgentState, node: str, **values: Any) -> dict[str, Any]:
     return {**values, "trace": trace}
 
 
+def _with_interrupt_marker(result: dict[str, Any]) -> AgentState:
+    interrupts = result.get("__interrupt__", ())
+    if not interrupts:
+        return result
+    first = interrupts[0]
+    payload = first.value if hasattr(first, "value") else first
+    return {**result, "interrupted": True, "interrupt_payload": payload}
+
+
+def _edited_task_arguments(
+    edited_arguments: dict[str, Any] | None,
+    task_id: str,
+    approval_task_count: int,
+) -> dict[str, Any] | None:
+    if not edited_arguments:
+        return None
+    keyed = edited_arguments.get(task_id)
+    if isinstance(keyed, dict):
+        return keyed
+    if approval_task_count == 1:
+        return edited_arguments
+    return None
+
+
+def _approval_summary(
+    approval_type: str,
+    user: AppUser,
+    client_ids: list[str],
+    tool_names: list[str],
+) -> str:
+    role_name = {"advisor": "投顾", "compliance": "合规人员", "admin": "管理员"}.get(user.role, user.role)
+    clients = "、".join(client_ids) if client_ids else "相关客户"
+    if approval_type == "risk_action":
+        return f"{role_name} {user.username} 申请为客户 {clients} 生成风险预警工单"
+    labels = {
+        "get_customer_context": "客户画像",
+        "get_margin_account": "两融数据",
+        "get_portfolio_positions": "持仓数据",
+        "get_portfolio_analytics": "投资组合分析",
+    }
+    operations = "与".join(dict.fromkeys(labels.get(name, name) for name in tool_names))
+    return f"{role_name} {user.username} 申请跨户查看客户 {clients} 的{operations}"
+
+
 def _summarize_node(name: str, result: dict[str, Any]) -> dict[str, Any]:
     if name == "planner" and isinstance(result.get("plan"), dict):
         plan = result["plan"]
@@ -572,7 +757,7 @@ def _summarize_node(name: str, result: dict[str, Any]) -> dict[str, Any]:
     if name == "executor" and isinstance(result.get("task_results"), dict):
         items = list(result["task_results"].values())
         ok = sum(1 for i in items if i.get("status") == "success")
-        blocked = sum(1 for i in items if i.get("status") in {"blocked_requires_approval", "forbidden"})
+        blocked = sum(1 for i in items if i.get("status") in {"needs_approval", "rejected_by_approver", "forbidden"})
         failed = sum(1 for i in items if i.get("status") == "error")
         return {"total": len(items), "success": ok, "blocked": blocked, "failed": failed}
     if name == "evidence_gate" and isinstance(result.get("evidence_gate"), dict):

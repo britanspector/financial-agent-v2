@@ -28,6 +28,7 @@ class EvidenceGateOutput(BaseModel):
 
 
 class AgentState(TypedDict, total=False):
+    thread_id: str
     session_id: int
     message: str
     retrieval_mode: Literal["auto", "hybrid", "bm25"]
@@ -41,6 +42,10 @@ class AgentState(TypedDict, total=False):
     repair_count: int
     replan_count: int
     validation_route: str
+    pending_approval_id: int
+    approval_context: dict[str, Any]
+    interrupted: bool
+    interrupt_payload: dict[str, Any]
     task_results: dict[str, dict[str, Any]]
     evidence_gate: dict[str, Any]
     evidence_route: str

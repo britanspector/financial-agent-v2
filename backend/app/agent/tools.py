@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-from datetime import date
-from typing import Any
+from datetime import date, datetime, timezone
+from typing import Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.rag_subgraph import RAGSubgraph
+from app.db.models import RiskAlertTicket
 from app.services.client_data import ClientDataService
 from app.services.market_data import MarketDataService
 
@@ -44,6 +46,14 @@ class MarketHistoryInput(BaseModel):
     end_date: str | None = Field(default=None, pattern=r"^\d{8}$")
 
 
+class RiskAlertTicketInput(BaseModel):
+    client_id: str = Field(min_length=1, max_length=100)
+    alert_type: Literal["margin_warning", "suitability_mismatch", "concentration_risk"]
+    severity: Literal["medium", "high", "critical"] = "high"
+    title: str = Field(min_length=1, max_length=200)
+    detail: str = Field(min_length=1, max_length=4000)
+
+
 class ToolSpec(BaseModel):
     name: str
     description: str
@@ -64,6 +74,7 @@ TOOL_SPECS = [
     ToolSpec(name="search_research_reports", description="Search local equity research reports.", scope="read:knowledge", input_model=KnowledgeInput, source_type="research_report"),
     ToolSpec(name="get_market_snapshot", description="Read the latest market snapshot, optionally for one security.", scope="read:market_data", input_model=MarketSnapshotInput),
     ToolSpec(name="get_market_history", description="Read daily market history for a security and date range.", scope="read:market_data", input_model=MarketHistoryInput),
+    ToolSpec(name="create_risk_alert_ticket", description="Create a formal margin risk warning or suitability mismatch alert ticket in the system (requires compliance approval for advisors).", scope="write:risk_alert", input_model=RiskAlertTicketInput),
 ]
 
 TOOL_SPEC_BY_NAME = {item.name: item for item in TOOL_SPECS}
@@ -101,6 +112,8 @@ class ToolCatalog:
         *,
         session: AsyncSession,
         retrieval_mode: Literal["auto", "hybrid", "bm25"] = "auto",
+        actor_user_id: int | None = None,
+        approval_request_id: int | None = None,
     ) -> Any:
         spec = TOOL_SPEC_BY_NAME[name]
         values = spec.input_model.model_validate(arguments)
@@ -118,6 +131,30 @@ class ToolCatalog:
             result = await self.market_data.get_market_snapshot(values.ts_code)
         elif name == "get_market_history":
             result = await self.market_data.get_market_history(**values.model_dump())
+        elif name == "create_risk_alert_ticket":
+            if actor_user_id is None:
+                raise ValueError("actor_user_id is required to create a risk alert ticket")
+            created_at = datetime.now(timezone.utc)
+            result = RiskAlertTicket(
+                ticket_no=f"RISK-{created_at:%Y%m%d}-{uuid4().hex[:6].upper()}",
+                **values.model_dump(),
+                created_by_user_id=actor_user_id,
+                approval_request_id=approval_request_id,
+                status="open",
+                created_at=created_at,
+            )
+            session.add(result)
+            await session.flush()
+            result = {
+                "ticket_no": result.ticket_no,
+                "client_id": result.client_id,
+                "alert_type": result.alert_type,
+                "severity": result.severity,
+                "title": result.title,
+                "detail": result.detail,
+                "status": result.status,
+                "created_at": result.created_at.isoformat(),
+            }
         else:  # pragma: no cover - guarded by validation
             raise KeyError(name)
         return result.model_dump(mode="json") if isinstance(result, BaseModel) else result

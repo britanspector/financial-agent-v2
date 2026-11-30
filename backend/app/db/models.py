@@ -47,6 +47,30 @@ class ApprovalRequest(Base):
     client_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     reason: Mapped[str] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(30), default="pending")
+    thread_id: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    session_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    approval_type: Mapped[str] = mapped_column(String(50), default="privilege_escalation")
+    tool_name: Mapped[str] = mapped_column(String(120), default="")
+    arguments_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    approver_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class RiskAlertTicket(Base):
+    __tablename__ = "risk_alert_tickets"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ticket_no: Mapped[str] = mapped_column(String(40), unique=True)
+    client_id: Mapped[str] = mapped_column(String(100), index=True)
+    alert_type: Mapped[str] = mapped_column(String(50))
+    severity: Mapped[str] = mapped_column(String(30))
+    title: Mapped[str] = mapped_column(String(200))
+    detail: Mapped[str] = mapped_column(Text)
+    created_by_user_id: Mapped[int] = mapped_column(Integer, index=True)
+    approval_request_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
 
