@@ -29,6 +29,7 @@ build/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
 npm-debug.log*
 
 # Local runtime data & generated artifacts

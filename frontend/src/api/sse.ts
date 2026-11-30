@@ -2,11 +2,7 @@ import { ApiError } from "@/api/client";
 import { useAuthStore } from "@/stores/useAuthStore";
 import type { ChatRequest, ChatStreamEvent } from "@/types/api";
 
-export interface ParsedSseEvent {
-  event: string;
-  data: string;
-  id?: string;
-}
+export interface ParsedSseEvent { event: string; data: string; id?: string }
 
 function parseBlock(block: string): ParsedSseEvent | null {
   let event = "message";
@@ -54,12 +50,10 @@ async function* decodedChunks(stream: ReadableStream<Uint8Array>): AsyncGenerato
     }
     const tail = decoder.decode();
     if (tail) yield tail;
-  } finally {
-    reader.releaseLock();
-  }
+  } finally { reader.releaseLock(); }
 }
 
-function decodeEvent(event: ParsedSseEvent): ChatStreamEvent | null {
+export function decodeEvent(event: ParsedSseEvent): ChatStreamEvent | null {
   const payload = JSON.parse(event.data) as Record<string, unknown>;
   switch (event.event) {
     case "session_info":
@@ -67,6 +61,7 @@ function decodeEvent(event: ParsedSseEvent): ChatStreamEvent | null {
     case "node_end":
     case "token":
     case "evidence":
+    case "approval_required":
     case "done":
     case "error":
       return { type: event.event, ...payload } as ChatStreamEvent;
@@ -75,33 +70,21 @@ function decodeEvent(event: ParsedSseEvent): ChatStreamEvent | null {
   }
 }
 
-export async function streamChat(
-  payload: ChatRequest,
-  onEvent: (event: ChatStreamEvent) => void | Promise<void>,
-  signal?: AbortSignal,
-): Promise<void> {
+export async function streamChat(payload: ChatRequest, onEvent: (event: ChatStreamEvent) => void | Promise<void>, signal?: AbortSignal): Promise<void> {
   const token = useAuthStore.getState().token;
   const response = await fetch("/api/chat/stream", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: JSON.stringify(payload),
     signal,
   });
   if (response.status === 401) useAuthStore.getState().logout();
   if (!response.ok) {
     let detail: unknown;
-    try {
-      detail = (await response.json()).detail;
-    } catch {
-      detail = response.statusText;
-    }
+    try { detail = (await response.json()).detail; } catch { detail = response.statusText; }
     throw new ApiError(typeof detail === "string" ? detail : `流式请求失败 (${response.status})`, response.status, detail);
   }
   if (!response.body) throw new Error("浏览器未提供可读的流式响应");
-
   for await (const parsed of parseSseLines(decodedChunks(response.body))) {
     const event = decodeEvent(parsed);
     if (event) await onEvent(event);

@@ -1,41 +1,26 @@
 export type UserRole = "advisor" | "compliance" | "admin";
 export type RetrievalMode = "auto" | "hybrid" | "bm25";
-export type PolicyDecision = "ALLOW" | "REQUIRE_APPROVAL" | "DENY";
+export type PolicyDecision = "ALLOW" | "REQUIRE_APPROVAL" | "DENY" | "APPROVED" | "REJECTED";
+export type ApprovalStatus = "pending" | "approved" | "rejected";
+export type ApprovalType = "privilege_escalation" | "risk_action";
+export type ToolName =
+  | "get_customer_context"
+  | "get_margin_account"
+  | "get_portfolio_positions"
+  | "get_portfolio_analytics"
+  | "search_regulatory_knowledge"
+  | "search_business_knowledge"
+  | "search_research_reports"
+  | "get_market_snapshot"
+  | "get_market_history"
+  | "create_risk_alert_ticket";
 
-export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
-export interface User {
-  id: number;
-  username: string;
-  role: UserRole;
-  allowed_client_ids: string[];
-}
-
-export interface TokenResponse {
-  access_token: string;
-  token_type: string;
-  user: User;
-}
-
-export interface Session {
-  id: number;
-  title: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface Usage {
-  prompt_tokens: number;
-  completion_tokens: number;
-  cached_tokens: number;
-  latency_ms: number;
-}
+export interface User { id: number; username: string; role: UserRole; allowed_client_ids: string[] }
+export interface TokenResponse { access_token: string; token_type: string; user: User }
+export interface Session { id: number; title: string; created_at: string; updated_at: string }
+export interface Usage { prompt_tokens: number; completion_tokens: number; cached_tokens: number; latency_ms: number }
 
 export interface GuardFlag {
   type: string;
@@ -62,16 +47,8 @@ export interface TraceNode {
   [key: string]: JsonValue | undefined;
 }
 
-interface EvidenceBase {
-  task_id?: string;
-  tool_name?: string;
-}
-
-export interface ToolResultEvidence extends EvidenceBase {
-  kind: "tool_result";
-  content: JsonValue;
-}
-
+interface EvidenceBase { task_id?: string; tool_name?: ToolName }
+export interface ToolResultEvidence extends EvidenceBase { kind: "tool_result"; content: JsonValue }
 export interface RagChunkEvidence extends EvidenceBase {
   kind: "rag_chunk";
   chunk_id?: string | number | null;
@@ -79,31 +56,95 @@ export interface RagChunkEvidence extends EvidenceBase {
   content?: string | null;
   metadata: Record<string, JsonValue>;
 }
-
 export type Evidence = ToolResultEvidence | RagChunkEvidence;
 export type EvidenceMap = Record<string, Evidence>;
+
+export interface ApprovalTask {
+  task_id: string;
+  tool_name: ToolName;
+  arguments: Record<string, JsonValue>;
+  scope?: string;
+  client_id?: string | null;
+  reason?: string | null;
+}
+
+export interface PendingApprovalPayload {
+  approval_id: number;
+  approval_type: ApprovalType;
+  summary: string;
+  client_id: string | null;
+  scope: string;
+  tasks: ApprovalTask[];
+  thread_id?: string | null;
+  session_id?: number | null;
+}
+
+export interface ApprovalItem {
+  id: number;
+  requester_id: number;
+  requester_username: string | null;
+  requester_role: UserRole | null;
+  scope: string;
+  client_id: string | null;
+  reason: ApprovalType;
+  status: ApprovalStatus;
+  thread_id: string | null;
+  session_id: number | null;
+  approval_type: ApprovalType;
+  tool_name: string;
+  arguments_json: { tasks: ApprovalTask[] };
+  summary: string;
+  approver_id: number | null;
+  approver_username: string | null;
+  decision_note: string | null;
+  decided_at: string | null;
+  created_at: string;
+}
+
+export interface ApprovalDecisionRequest {
+  decision: "approved" | "rejected";
+  decision_note?: string | null;
+  edited_arguments?: Record<string, JsonValue> | null;
+}
+
+export interface ApprovalDecisionResponse {
+  approval: ApprovalItem;
+  session_id: number | null;
+  message_id: number | null;
+  answer: string;
+  evidence: EvidenceMap;
+  trace: TraceNode[];
+  usage: Partial<Usage>;
+  guard_flags: GuardFlag[];
+}
+
+export interface RiskAlertTicketItem {
+  id: number;
+  ticket_no: string;
+  client_id: string;
+  alert_type: "margin_warning" | "suitability_mismatch" | "concentration_risk";
+  severity: "high" | "critical" | "medium";
+  title: string;
+  detail: string;
+  created_by_user_id: number;
+  approval_request_id: number | null;
+  status: "open";
+  created_at: string;
+}
 
 export interface MessageMetadata {
   evidence?: EvidenceMap;
   trace?: TraceNode[];
   usage?: Partial<Usage>;
   guard_flags?: GuardFlag[];
+  status?: "completed" | "pending_approval";
+  approval_id?: number;
+  approval?: PendingApprovalPayload & { status: ApprovalStatus };
+  approval_decision?: "approved" | "rejected";
 }
 
-export interface ChatMessage {
-  id: number;
-  role: "user" | "assistant" | string;
-  content: string;
-  metadata_json: MessageMetadata;
-  created_at: string;
-}
-
-export interface ChatRequest {
-  session_id: number | null;
-  message: string;
-  retrieval_mode: RetrievalMode;
-}
-
+export interface ChatMessage { id: number; role: "user" | "assistant"; content: string; metadata_json: MessageMetadata; created_at: string }
+export interface ChatRequest { session_id: number | null; message: string; retrieval_mode: RetrievalMode }
 export interface ChatResponse {
   session_id: number;
   message_id: number;
@@ -112,63 +153,37 @@ export interface ChatResponse {
   trace: TraceNode[];
   usage: Usage;
   guard_flags: GuardFlag[];
+  status: "completed" | "pending_approval";
+  pending_approval: PendingApprovalPayload | null;
 }
 
-export interface AuditLog {
+export interface AuditLogItem {
   id: number;
   actor_user_id: number | null;
+  actor_username: string | null;
+  actor_role: UserRole | null;
   action: string;
   resource: string;
   policy_decision: PolicyDecision | null;
   details: Record<string, JsonValue>;
   created_at: string;
 }
+export type AuditLog = AuditLogItem;
 
-export interface SessionInfoEvent {
-  type: "session_info";
-  session_id: number;
-}
-
-export interface NodeStartEvent {
-  type: "node_start";
-  node: string;
-}
-
-export interface NodeEndEvent extends Omit<TraceNode, "node"> {
-  type: "node_end";
-  node: string;
-  duration_ms: number;
-}
-
-export interface TokenEvent {
-  type: "token";
-  delta: string;
-}
-
-export interface EvidenceEvent {
-  type: "evidence";
-  evidence: EvidenceMap;
-}
-
+export interface SessionInfoEvent { type: "session_info"; session_id: number }
+export interface NodeStartEvent { type: "node_start"; node: string }
+export interface NodeEndEvent extends Omit<TraceNode, "node"> { type: "node_end"; node: string; duration_ms: number }
+export interface TokenEvent { type: "token"; delta: string }
+export interface EvidenceEvent { type: "evidence"; evidence: EvidenceMap }
+export interface ApprovalRequiredEvent extends PendingApprovalPayload { type: "approval_required"; message_id: number }
 export interface DoneEvent {
   type: "done";
   session_id: number;
   message_id: number;
-  answer: string;
-  usage: Usage;
-  guard_flags: GuardFlag[];
+  answer?: string;
+  usage?: Partial<Usage>;
+  guard_flags?: GuardFlag[];
+  status: "completed" | "pending_approval";
 }
-
-export interface ErrorEvent {
-  type: "error";
-  message: string;
-}
-
-export type ChatStreamEvent =
-  | SessionInfoEvent
-  | NodeStartEvent
-  | NodeEndEvent
-  | TokenEvent
-  | EvidenceEvent
-  | DoneEvent
-  | ErrorEvent;
+export interface ErrorEvent { type: "error"; message: string }
+export type ChatStreamEvent = SessionInfoEvent | NodeStartEvent | NodeEndEvent | TokenEvent | EvidenceEvent | ApprovalRequiredEvent | DoneEvent | ErrorEvent;
