@@ -166,9 +166,14 @@ async def extract_and_store_memories(
                 {
                     "role": "system",
                     "content": (
-                        "Extract only durable cross-session user facts or preferences. Skip transient questions, "
-                        "temporary values, and assistant claims. Return JSON {memories:[{category,content}]}; "
-                        "category must be preference, watched_entity, domain_constraint, or risk_note; maximum 3."
+                        "You manage cross-session long-term memories for a securities advisor/compliance staff member (NOT a retail investor). "
+                        "Be conservative and prefer returning {\"memories\": []} over noisy entries.\n"
+                        "Rules:\n"
+                        "1. NEVER extract built-in system compliance baselines (e.g., no buy/sell advice, cite sources, no fabrication).\n"
+                        "2. NEVER extract one-off task instructions or query parameters unless the user explicitly states a recurring personal habit (e.g. '以后', '默认', '我习惯', '记住').\n"
+                        "3. Category 'preference' is ONLY for the advisor's own durable reporting/workflow habits (prefix with '投顾偏好：').\n"
+                        "4. Any 'watched_entity', 'risk_note', or client-specific 'domain_constraint' MUST explicitly bind the client_id (e.g. '客户 syn-user-0001：...') or security symbol. NEVER write ambiguous '用户要求...'.\n"
+                        "Return JSON {\"memories\": [{\"category\": ..., \"content\": ...}]}; category must be preference, watched_entity, domain_constraint, or risk_note; maximum 3."
                     ),
                 },
                 {
@@ -199,6 +204,8 @@ async def extract_and_store_memories(
             category = str(candidate.get("category", "")).strip()
             content = str(candidate.get("content", "")).strip()
             if category not in MEMORY_CATEGORIES or not content:
+                continue
+            if _is_low_signal_or_baseline(category, content):
                 continue
             value = _normalize_memory(content)
             if not value or any(value in old or old in value for old in normalized if old):
@@ -242,3 +249,28 @@ def _normalize_memory(value: str) -> str:
 def _validate_category(category: str) -> None:
     if category not in MEMORY_CATEGORIES:
         raise ValueError(f"Unsupported memory category: {category}")
+
+
+_BASELINE_PHRASES = (
+    "不要提供买卖建议",
+    "不要给买卖建议",
+    "不提供买卖建议",
+    "不给出买卖建议",
+    "不构成投资建议",
+    "注明证据来源",
+    "不要编造",
+    "no buy/sell advice",
+)
+
+
+def _is_low_signal_or_baseline(category: str, content: str) -> bool:
+    """Reject built-in compliance baselines and vague/unscoped memory fragments."""
+    compact = _normalize_memory(content)
+    if len(compact) < 6:
+        return True
+    lower = content.casefold()
+    if any(phrase in lower for phrase in _BASELINE_PHRASES):
+        return True
+    if category == "risk_note" and not re.search(r"(syn-user-\d+|\d{6}\.(?:SH|SZ)|SYN\d{3})", content, re.IGNORECASE):
+        return True
+    return False

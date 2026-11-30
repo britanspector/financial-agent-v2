@@ -265,3 +265,12 @@ async def test_memory_crud_isolation_chat_telemetry_persistence_and_injection(m4
     deleted = await client.delete(f"/api/memories/{memory_id}", headers=advisor)
     assert deleted.json() == {"deleted": True}
     assert (await client.get("/api/memories", headers=advisor)).json() == []
+
+
+def test_memory_hygiene_rejects_baselines_and_unscoped_risk_notes():
+    from app.agent.memory_store import _is_low_signal_or_baseline
+
+    assert _is_low_signal_or_baseline("domain_constraint", "用户明确要求不要提供买卖建议") is True
+    assert _is_low_signal_or_baseline("risk_note", "该客户维持担保比例偏低") is True
+    assert _is_low_signal_or_baseline("risk_note", "客户 syn-user-0001：低风险评级但开通两融，存在适当性错配") is False
+    assert _is_low_signal_or_baseline("preference", "投顾偏好：回复优先用指标表格和要点呈现结论") is False
