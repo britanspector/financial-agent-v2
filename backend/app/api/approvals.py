@@ -10,6 +10,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.graph import FinancialAgentGraph
+from app.api.chat import _schedule_memory_extraction
 from app.api.deps import current_user
 from app.core.rbac import PolicyDecision, authorize
 from app.db.models import AppUser, ApprovalRequest, ChatMessage, RiskAlertTicket
@@ -195,6 +196,9 @@ async def decide_approval(
                 "trace": state.get("trace", []),
                 "usage": state.get("usage", {}),
                 "guard_flags": state.get("guard_flags", []),
+                "llm_calls": state.get("llm_calls", []),
+                "context_metrics": state.get("context_metrics", {}),
+                "trace_edges": state.get("trace_edges", []),
                 "approval_id": approval.id,
                 "approval_decision": payload.decision,
             },
@@ -203,6 +207,13 @@ async def decide_approval(
     await session.commit()
     if final_message is not None:
         await session.refresh(final_message)
+        _schedule_memory_extraction(
+            request,
+            user_id=requester.id,
+            session_id=approval.session_id,
+            user_message=state.get("message", ""),
+            assistant_answer=final_message.content,
+        )
 
     users = await _users_for_approvals(session, [approval])
     return {
@@ -214,6 +225,9 @@ async def decide_approval(
         "trace": state.get("trace", []),
         "usage": state.get("usage", {}),
         "guard_flags": state.get("guard_flags", []),
+        "llm_calls": state.get("llm_calls", []),
+        "context_metrics": state.get("context_metrics", {}),
+        "trace_edges": state.get("trace_edges", []),
     }
 
 

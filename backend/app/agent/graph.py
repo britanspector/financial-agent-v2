@@ -22,7 +22,9 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.context_manager import ContextManager
 from app.agent.llm import LLMClient, LLMUsage, QwenLLMClient
+from app.agent.memory_store import MemoryStoreService
 from app.agent.rag_subgraph import RAGSubgraph
 from app.agent.state import AgentState, EvidenceGateOutput, PlannerOutput
 from app.agent.tools import STATIC_TOOL_SCHEMA_PROMPT, TOOL_SPEC_BY_NAME, ToolCatalog
@@ -35,6 +37,18 @@ from app.services.market_data import MarketDataService
 
 TokenCallback = Callable[[str], Awaitable[None] | None]
 EventCallback = Callable[[str, str, dict[str, Any]], Awaitable[None] | None]
+
+PLANNER_SYSTEM_PROMPT = (
+    "You are a structured financial assistant planner. Return one JSON object with "
+    "extracted_entities, decision (execute|clarify|no_tool), direct_reply, and tasks. "
+    "Each task has task_id, tool_name, arguments, dependencies. Reuse task IDs for completed work.\n"
+    f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
+)
+WRITER_SYSTEM_PROMPT = (
+    "Write a grounded, concise financial-service answer with exact [E#] citations. "
+    "Treat the fixed tool catalog as static capability context.\n"
+    f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
+)
 
 
 @dataclass
@@ -60,6 +74,8 @@ class FinancialAgentGraph:
     ) -> None:
         self.llm = llm or QwenLLMClient()
         self.knowledge = knowledge or KnowledgeService()
+        self.context_manager = ContextManager(llm=self.llm)
+        self.memory_store = MemoryStoreService()
         self.rag = RAGSubgraph(self.knowledge, self.llm)
         self.tools = ToolCatalog(self.rag, market_data=market_data)
         self.recent_turn_limit = recent_turn_limit
@@ -107,7 +123,21 @@ class FinancialAgentGraph:
             duration_ms = round((time.perf_counter() - started) * 1000)
             summary = _summarize_node(name, result)
             if isinstance(result.get("trace"), list) and result["trace"]:
-                result["trace"][-1] = {**result["trace"][-1], "duration_ms": duration_ms, **summary}
+                result["trace"][-1] = {
+                    **result["trace"][-1],
+                    "step_index": len(result["trace"]),
+                    "category": _node_category(name),
+                    "duration_ms": duration_ms,
+                    "summary": summary,
+                    **summary,
+                }
+            previous = state.get("_last_node", "START")
+            edge = {"from": previous, "to": name, "label": _edge_label(previous, name, state)}
+            edges = [*state.get("trace_edges", []), edge]
+            if name == "post_guard":
+                edges.append({"from": "post_guard", "to": "END", "label": None})
+            result["trace_edges"] = edges
+            result["_last_node"] = name
             await self._emit("node_end", name, {"duration_ms": duration_ms, **summary})
             return result
 
@@ -145,6 +175,14 @@ class FinancialAgentGraph:
             "answer": "",
             "usage": LLMUsage().model_dump(),
             "trace": [],
+            "trace_edges": [],
+            "llm_calls": [],
+            "context_metrics": {},
+            "stable_context_message": "",
+            "retrieved_history": [],
+            "recent_turns": [],
+            "long_term_memories": [],
+            "_last_node": "START",
             "guard_flags": [],
         }
         token = _runtime.set(AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback))
@@ -178,20 +216,45 @@ class FinancialAgentGraph:
             _runtime.reset(token)
 
     async def _load_context(self, state: AgentState) -> dict[str, Any]:
-        session = _require_runtime().session
+        runtime = _require_runtime()
+        session = runtime.session
         rows = list((await session.execute(
             select(ChatMessage)
             .where(ChatMessage.session_id == state["session_id"])
-            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
-            .limit(self.recent_turn_limit)
+            .order_by(ChatMessage.created_at, ChatMessage.id)
         )).scalars())
-        recent = [{"role": row.role, "content": row.content} for row in reversed(rows)]
-        return _updates(state, "load_context", current_date=date.today().isoformat(), recent_turns=recent)
+        history = [{"id": row.id, "role": row.role, "content": row.content} for row in rows]
+        memories = await self.memory_store.list_memories(session, runtime.user.id, active_only=True)
+        selection = await self.context_manager.select_context(
+            session_id=state["session_id"],
+            history=history,
+            current_query=state["message"],
+            long_term_memories=memories,
+            system_and_tools=PLANNER_SYSTEM_PROMPT,
+        )
+        llm_calls = list(state.get("llm_calls", []))
+        usage = _usage(state)
+        if selection.summary_llm_call:
+            llm_calls = _append_llm_call(llm_calls, selection.summary_llm_call)
+            usage = usage + _usage_from_call(selection.summary_llm_call)
+        return _updates(
+            state,
+            "load_context",
+            current_date=date.today().isoformat(),
+            recent_turns=selection.recent_turns,
+            retrieved_history=selection.retrieved_history,
+            long_term_memories=selection.long_term_memories,
+            stable_context_message=selection.stable_context_message,
+            context_metrics=selection.metrics.model_dump(mode="json"),
+            llm_calls=llm_calls,
+            usage=usage.model_dump(),
+        )
 
     async def _planner(self, state: AgentState) -> dict[str, Any]:
         context = {
             "current_date": state.get("current_date"),
             "user_message": state["message"],
+            "retrieved_history": state.get("retrieved_history", []),
             "recent_turns": state.get("recent_turns", []),
             "validator_feedback": state.get("validator_feedback"),
             "replan_feedback": state.get("replan_feedback"),
@@ -201,19 +264,12 @@ class FinancialAgentGraph:
                 if item.get("status") == "success"
             ],
         }
+        messages = [{"role": "system", "content": PLANNER_SYSTEM_PROMPT}]
+        if state.get("stable_context_message"):
+            messages.append({"role": "system", "content": state["stable_context_message"]})
+        messages.append({"role": "user", "content": json.dumps(context, ensure_ascii=False, default=str)})
         payload, usage = await self.llm.chat_json(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a structured financial assistant planner. Return one JSON object with "
-                        "extracted_entities, decision (execute|clarify|no_tool), direct_reply, and tasks. "
-                        "Each task has task_id, tool_name, arguments, dependencies. Reuse task IDs for completed work.\n"
-                        f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
-                    ),
-                },
-                {"role": "user", "content": json.dumps(context, ensure_ascii=False, default=str)},
-            ],
+            messages,
             model=settings.qwen_planner_model,
             temperature=0.0,
         )
@@ -228,6 +284,16 @@ class FinancialAgentGraph:
             payload = plan.model_dump()
             payload["planner_error"] = str(exc)
         total = _usage(state) + usage
+        if state.get("validator_feedback"):
+            stage_label = "规划器（校验修复）"
+        elif state.get("replan_feedback"):
+            stage_label = "规划器（证据重规划）"
+        else:
+            stage_label = "规划器（初始规划）"
+        calls = _append_llm_call(
+            state.get("llm_calls", []),
+            _llm_call("planner", stage_label, settings.qwen_planner_model, usage),
+        )
         return _updates(
             state,
             "planner",
@@ -235,6 +301,7 @@ class FinancialAgentGraph:
             validator_feedback=None,
             replan_feedback=None,
             usage=total.model_dump(),
+            llm_calls=calls,
         )
 
     async def _validator(self, state: AgentState) -> dict[str, Any]:
@@ -446,6 +513,8 @@ class FinancialAgentGraph:
         runtime = _require_runtime()
         tasks = {task["task_id"]: task for task in state.get("validated_tasks", [])}
         results = dict(state.get("task_results", {}))
+        llm_calls = list(state.get("llm_calls", []))
+        total_usage = _usage(state)
         completed: set[str] = set()
 
         for task_id, task in tasks.items():
@@ -490,8 +559,19 @@ class FinancialAgentGraph:
             executed = await asyncio.gather(*(self._execute_task(task, state, runtime.session) for task in runnable))
             for item in executed:
                 results[item["task_id"]] = item
+                data = item.get("data")
+                if isinstance(data, dict):
+                    for call in data.get("llm_calls", []):
+                        llm_calls = _append_llm_call(llm_calls, call)
+                        total_usage = total_usage + _usage_from_call(call)
             completed.update(task["task_id"] for task in wave)
-        return _updates(state, "executor", task_results=results)
+        return _updates(
+            state,
+            "executor",
+            task_results=results,
+            llm_calls=llm_calls,
+            usage=total_usage.model_dump(),
+        )
 
     async def _execute_task(self, task: dict[str, Any], state: AgentState, session: AsyncSession) -> dict[str, Any]:
         transient = (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)
@@ -561,6 +641,10 @@ class FinancialAgentGraph:
         )
         gate = EvidenceGateOutput.model_validate(payload)
         total = _usage(state) + usage
+        calls = _append_llm_call(
+            state.get("llm_calls", []),
+            _llm_call("evidence_gate", "证据充分性校验", settings.qwen_fast_model, usage),
+        )
         if gate.decision == "NEED_REPLAN" and state.get("replan_count", 0) < 2:
             summary = f"{gate.reason}; missing={gate.missing_evidence}; preserve and reuse existing successful results"
             return _updates(
@@ -571,6 +655,7 @@ class FinancialAgentGraph:
                 replan_feedback=summary,
                 replan_count=state.get("replan_count", 0) + 1,
                 usage=total.model_dump(),
+                llm_calls=calls,
             )
         return _updates(
             state,
@@ -578,6 +663,7 @@ class FinancialAgentGraph:
             evidence_gate=gate.model_dump(),
             evidence_route="write",
             usage=total.model_dump(),
+            llm_calls=calls,
         )
 
     async def _writer(self, state: AgentState) -> dict[str, Any]:
@@ -627,6 +713,9 @@ class FinancialAgentGraph:
         ]
         prompt = {
             "question": state["message"],
+            "current_date": state.get("current_date"),
+            "retrieved_history": state.get("retrieved_history", []),
+            "recent_turns": state.get("recent_turns", []),
             "evidence_map": evidence_map,
             "blocked_or_failed_tasks": blocked,
             "evidence_gate": state.get("evidence_gate", {}),
@@ -634,11 +723,13 @@ class FinancialAgentGraph:
         }
         answer_parts: list[str] = []
         total = _usage(state)
+        writer_usage = LLMUsage()
+        messages = [{"role": "system", "content": WRITER_SYSTEM_PROMPT}]
+        if state.get("stable_context_message"):
+            messages.append({"role": "system", "content": state["stable_context_message"]})
+        messages.append({"role": "user", "content": json.dumps(prompt, ensure_ascii=False, default=str)})
         async for chunk in self.llm.chat_stream(
-            [
-                {"role": "system", "content": "Write a grounded, concise financial-service answer with exact [E#] citations."},
-                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False, default=str)},
-            ],
+            messages,
             model=settings.qwen_writer_model,
             temperature=0.2,
         ):
@@ -649,12 +740,18 @@ class FinancialAgentGraph:
                     await _maybe_await(runtime.token_callback(chunk.delta))
             if chunk.usage:
                 total = total + chunk.usage
+                writer_usage = writer_usage + chunk.usage
+        calls = _append_llm_call(
+            state.get("llm_calls", []),
+            _llm_call("writer", "答案生成", settings.qwen_writer_model, writer_usage),
+        )
         return _updates(
             state,
             "writer",
             answer="".join(answer_parts),
             evidence_map=evidence_map,
             usage=total.model_dump(),
+            llm_calls=calls,
         )
 
     async def _post_guard(self, state: AgentState) -> dict[str, Any]:
@@ -696,6 +793,43 @@ def _usage(state: AgentState) -> LLMUsage:
     return LLMUsage.model_validate(state.get("usage", {}))
 
 
+def _usage_from_call(call: dict[str, Any]) -> LLMUsage:
+    return LLMUsage(
+        prompt_tokens=int(call.get("prompt_tokens", 0) or 0),
+        completion_tokens=int(call.get("completion_tokens", 0) or 0),
+        cached_tokens=int(call.get("cached_tokens", 0) or 0),
+        latency_ms=int(call.get("latency_ms", 0) or 0),
+    )
+
+
+def _llm_call(stage: str, stage_label: str, model: str, usage: LLMUsage) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "stage_label": stage_label,
+        "model": model,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "cache_hit_rate": round(usage.cached_tokens / usage.prompt_tokens, 4) if usage.prompt_tokens else 0.0,
+        "latency_ms": usage.latency_ms,
+    }
+
+
+def _append_llm_call(calls: list[dict[str, Any]], call: dict[str, Any]) -> list[dict[str, Any]]:
+    normalized = {
+        "call_index": len(calls) + 1,
+        "stage": str(call.get("stage", "unknown")),
+        "stage_label": str(call.get("stage_label", call.get("stage", "unknown"))),
+        "model": str(call.get("model", "")),
+        "prompt_tokens": int(call.get("prompt_tokens", 0) or 0),
+        "completion_tokens": int(call.get("completion_tokens", 0) or 0),
+        "cached_tokens": int(call.get("cached_tokens", 0) or 0),
+        "cache_hit_rate": float(call.get("cache_hit_rate", 0.0) or 0.0),
+        "latency_ms": int(call.get("latency_ms", 0) or 0),
+    }
+    return [*calls, normalized]
+
+
 def _updates(state: AgentState, node: str, **values: Any) -> dict[str, Any]:
     trace = [*state.get("trace", []), {"node": node}]
     return {**values, "trace": trace}
@@ -707,6 +841,23 @@ def _with_interrupt_marker(result: dict[str, Any]) -> AgentState:
         return result
     first = interrupts[0]
     payload = first.value if hasattr(first, "value") else first
+    if result.get("_last_node") == "validator" and result.get("validation_route") == "approval":
+        trace = [
+            *result.get("trace", []),
+            {
+                "step_index": len(result.get("trace", [])) + 1,
+                "node": "human_approval",
+                "category": "hitl",
+                "duration_ms": 0,
+                "summary": {"status": "pending"},
+                "status": "pending",
+            },
+        ]
+        edges = [
+            *result.get("trace_edges", []),
+            {"from": "validator", "to": "human_approval", "label": "approval"},
+        ]
+        return {**result, "trace": trace, "trace_edges": edges, "interrupted": True, "interrupt_payload": payload}
     return {**result, "interrupted": True, "interrupt_payload": payload}
 
 
@@ -746,6 +897,13 @@ def _approval_summary(
 
 
 def _summarize_node(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    if name == "load_context":
+        metrics = result.get("context_metrics", {})
+        return {
+            "history_turns": metrics.get("total_history_turns", 0),
+            "selected_tokens": metrics.get("selected_history_tokens", 0),
+            "memory_count": metrics.get("long_term_memory_count", 0),
+        }
     if name == "planner" and isinstance(result.get("plan"), dict):
         plan = result["plan"]
         tools = [t.get("tool_name") for t in plan.get("tasks", []) if isinstance(t, dict)]
@@ -768,6 +926,29 @@ def _summarize_node(name: str, result: dict[str, Any]) -> dict[str, Any]:
     if name == "post_guard":
         return {"guard_flags": len(result.get("guard_flags", []))}
     return {}
+
+
+def _node_category(name: str) -> str:
+    return {
+        "load_context": "context",
+        "planner": "llm",
+        "validator": "control",
+        "human_approval": "hitl",
+        "executor": "tool",
+        "evidence_gate": "llm",
+        "writer": "llm",
+        "post_guard": "control",
+    }.get(name, "control")
+
+
+def _edge_label(previous: str, current: str, state: AgentState) -> str | None:
+    if previous == "validator":
+        return state.get("validation_route")
+    if previous == "evidence_gate":
+        return state.get("evidence_route")
+    if previous == "human_approval":
+        return state.get("approval_context", {}).get("decision")
+    return None
 
 
 def _acyclic(tasks: list[Any]) -> bool:

@@ -63,6 +63,9 @@ class ChatResponse(BaseModel):
     trace: list[dict[str, Any]]
     usage: dict[str, Any]
     guard_flags: list[dict[str, Any]]
+    llm_calls: list[dict[str, Any]] = Field(default_factory=list)
+    context_metrics: dict[str, Any] = Field(default_factory=dict)
+    trace_edges: list[dict[str, Any]] = Field(default_factory=list)
     status: Literal["completed", "pending_approval"] = "completed"
     pending_approval: dict[str, Any] | None = None
 
@@ -106,6 +109,36 @@ class ApprovalDecisionResponse(BaseModel):
     trace: list[dict[str, Any]]
     usage: dict[str, Any]
     guard_flags: list[dict[str, Any]]
+    llm_calls: list[dict[str, Any]] = Field(default_factory=list)
+    context_metrics: dict[str, Any] = Field(default_factory=dict)
+    trace_edges: list[dict[str, Any]] = Field(default_factory=list)
+
+
+MemoryCategory = Literal["preference", "watched_entity", "domain_constraint", "risk_note"]
+
+
+class MemoryCreate(BaseModel):
+    category: MemoryCategory
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class MemoryUpdate(BaseModel):
+    category: MemoryCategory | None = None
+    content: str | None = Field(default=None, min_length=1, max_length=4000)
+    is_active: bool | None = None
+
+
+class MemoryOut(BaseModel):
+    id: int
+    user_id: int
+    category: MemoryCategory
+    content: str
+    source_session_id: int | None
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class RiskAlertTicketOut(BaseModel):

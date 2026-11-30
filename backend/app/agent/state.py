@@ -34,7 +34,11 @@ class AgentState(TypedDict, total=False):
     retrieval_mode: Literal["auto", "hybrid", "bm25"]
     user: dict[str, Any]
     current_date: str
+    stable_context_message: str
+    retrieved_history: list[dict[str, Any]]
     recent_turns: list[dict[str, Any]]
+    long_term_memories: list[dict[str, Any]]
+    context_metrics: dict[str, Any]
     plan: dict[str, Any]
     validated_tasks: list[dict[str, Any]]
     validator_feedback: str | None
@@ -53,4 +57,7 @@ class AgentState(TypedDict, total=False):
     answer: str
     usage: dict[str, Any]
     trace: list[dict[str, Any]]
+    trace_edges: list[dict[str, Any]]
+    llm_calls: list[dict[str, Any]]
+    _last_node: str
     guard_flags: list[dict[str, Any]]

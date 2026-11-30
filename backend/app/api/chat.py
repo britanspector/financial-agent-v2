@@ -13,9 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.graph import FinancialAgentGraph
+from app.agent.memory_store import extract_and_store_memories
 from app.api.deps import current_user
+from app.core.config import settings
 from app.db.models import AppUser, ChatMessage, ChatSession
-from app.db.session import get_session
+from app.db.session import AsyncSessionLocal, get_session
 from app.schemas import ChatRequest, ChatResponse
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -72,6 +74,9 @@ async def _save_assistant(session: AsyncSession, session_id: int, state: dict[st
         "trace": state.get("trace", []),
         "usage": state.get("usage", {}),
         "guard_flags": state.get("guard_flags", []),
+        "llm_calls": state.get("llm_calls", []),
+        "context_metrics": state.get("context_metrics", {}),
+        "trace_edges": state.get("trace_edges", []),
         "status": "pending_approval" if interrupted else "completed",
     }
     if interrupted:
@@ -89,6 +94,45 @@ async def _save_assistant(session: AsyncSession, session_id: int, state: dict[st
     await session.commit()
     await session.refresh(row)
     return row
+
+
+def _schedule_memory_extraction(
+    request: Request,
+    *,
+    user_id: int,
+    session_id: int,
+    user_message: str,
+    assistant_answer: str,
+) -> None:
+    custom_extractor = getattr(request.app.state, "memory_extractor", None)
+    configured_key = settings.qwen_api_key.get_secret_value() if settings.qwen_api_key else ""
+    if not settings.memory_auto_extract_enabled or (not configured_key and custom_extractor is None):
+        return
+    graph = _graph(request)
+    extractor = custom_extractor or extract_and_store_memories
+    session_factory = getattr(request.app.state, "memory_session_factory", AsyncSessionLocal)
+
+    async def run() -> None:
+        try:
+            await extractor(
+                getattr(graph, "llm", None),
+                session_factory,
+                user_id=user_id,
+                session_id=session_id,
+                user_message=user_message,
+                assistant_answer=assistant_answer,
+            )
+        except Exception:
+            # Custom test/application extractors receive the same never-fail guarantee.
+            return
+
+    task = asyncio.create_task(run())
+    tasks = getattr(request.app.state, "memory_background_tasks", None)
+    if tasks is None:
+        tasks = set()
+        request.app.state.memory_background_tasks = tasks
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
 
 
 @router.post("", response_model=ChatResponse)
@@ -109,6 +153,14 @@ async def chat(
         thread_id=thread_id,
     )
     assistant = await _save_assistant(session, chat_session.id, state)
+    if not state.get("interrupted"):
+        _schedule_memory_extraction(
+            request,
+            user_id=user.id,
+            session_id=chat_session.id,
+            user_message=payload.message,
+            assistant_answer=assistant.content,
+        )
     return ChatResponse(
         session_id=chat_session.id,
         message_id=assistant.id,
@@ -117,6 +169,9 @@ async def chat(
         trace=state.get("trace", []),
         usage=state.get("usage", {}),
         guard_flags=state.get("guard_flags", []),
+        llm_calls=state.get("llm_calls", []),
+        context_metrics=state.get("context_metrics", {}),
+        trace_edges=state.get("trace_edges", []),
         status="pending_approval" if state.get("interrupted") else "completed",
         pending_approval=state.get("interrupt_payload") if state.get("interrupted") else None,
     )
@@ -165,9 +220,24 @@ async def chat_stream(
                     await queue.put(("done", {
                         "session_id": chat_session.id,
                         "message_id": assistant.id,
+                        "answer": assistant.content,
+                        "evidence": state.get("evidence_map", {}),
+                        "trace": state.get("trace", []),
+                        "usage": state.get("usage", {}),
+                        "guard_flags": state.get("guard_flags", []),
+                        "llm_calls": state.get("llm_calls", []),
+                        "context_metrics": state.get("context_metrics", {}),
+                        "trace_edges": state.get("trace_edges", []),
                         "status": "pending_approval",
                     }))
                     return
+                _schedule_memory_extraction(
+                    request,
+                    user_id=user.id,
+                    session_id=chat_session.id,
+                    user_message=payload.message,
+                    assistant_answer=assistant.content,
+                )
                 await queue.put(("evidence", {"evidence": state.get("evidence_map", {})}))
                 await queue.put(("done", {
                     "session_id": chat_session.id,
@@ -175,6 +245,11 @@ async def chat_stream(
                     "answer": state.get("answer", ""),
                     "usage": state.get("usage", {}),
                     "guard_flags": state.get("guard_flags", []),
+                    "evidence": state.get("evidence_map", {}),
+                    "trace": state.get("trace", []),
+                    "llm_calls": state.get("llm_calls", []),
+                    "context_metrics": state.get("context_metrics", {}),
+                    "trace_edges": state.get("trace_edges", []),
                     "status": "completed",
                 }))
             except Exception as exc:

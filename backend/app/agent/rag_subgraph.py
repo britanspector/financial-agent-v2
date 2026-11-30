@@ -25,6 +25,7 @@ class RAGSubgraphResult(BaseModel):
     retrieval_mode: Literal["hybrid", "bm25"]
     sufficient: bool
     usage: LLMUsage = Field(default_factory=LLMUsage)
+    llm_calls: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RAGState(TypedDict, total=False):
@@ -40,6 +41,7 @@ class RAGState(TypedDict, total=False):
     grade_reason: str
     suggested_query: str | None
     usage: dict[str, Any]
+    llm_calls: list[dict[str, Any]]
 
 
 class RAGSubgraph:
@@ -85,11 +87,24 @@ class RAGSubgraph:
         )
         grade = RelevanceGrade.model_validate(payload)
         total = LLMUsage.model_validate(state.get("usage", {})) + usage
+        attempt = state.get("attempts", 1)
+        source_type = state.get("source_type") or "all"
+        call = {
+            "stage": "rag_grade",
+            "stage_label": f"RAG 相关性评估 ({source_type} · 第{attempt}轮)",
+            "model": settings.qwen_fast_model,
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "cached_tokens": usage.cached_tokens,
+            "cache_hit_rate": round(usage.cached_tokens / usage.prompt_tokens, 4) if usage.prompt_tokens else 0.0,
+            "latency_ms": usage.latency_ms,
+        }
         return {
             "sufficient": grade.sufficient,
             "grade_reason": grade.reason,
             "suggested_query": grade.suggested_query,
             "usage": total.model_dump(),
+            "llm_calls": [*state.get("llm_calls", []), call],
         }
 
     @staticmethod
@@ -117,6 +132,7 @@ class RAGSubgraph:
             "attempts": 0,
             "queries_tried": [],
             "usage": LLMUsage().model_dump(),
+            "llm_calls": [],
         })
         return RAGSubgraphResult(
             chunks=[Evidence.model_validate(item) for item in result.get("chunks", [])],
@@ -125,4 +141,5 @@ class RAGSubgraph:
             retrieval_mode=result.get("retrieval_mode", "bm25"),
             sufficient=result.get("sufficient", False),
             usage=LLMUsage.model_validate(result.get("usage", {})),
+            llm_calls=result.get("llm_calls", []),
         )

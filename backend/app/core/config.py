@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -27,6 +28,11 @@ class Settings(BaseSettings):
     tushare_base_url: str = "https://api.tushare.pro"
     knowledge_manifest_path: str = "data/knowledge/manifest.json"
     knowledge_index_path: str = "data/knowledge/index/embeddings.npz"
+    context_strategy: Literal["summary_retrieval", "budgeted", "full_history"] = "summary_retrieval"
+    context_history_budget_tokens: int = 2400
+    context_recent_n: int = 4
+    context_retrieval_top_k: int = 3
+    memory_auto_extract_enabled: bool = True
 
     model_config = SettingsConfigDict(env_file=ROOT_DIR / ".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False)
 
