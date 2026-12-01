@@ -51,6 +51,7 @@ class AgentState(TypedDict, total=False):
     interrupted: bool
     interrupt_payload: dict[str, Any]
     task_results: dict[str, dict[str, Any]]
+    last_executor_new_tasks: int
     evidence_gate: dict[str, Any]
     evidence_route: str
     evidence_map: dict[str, Any]

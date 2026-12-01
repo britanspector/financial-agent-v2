@@ -345,6 +345,7 @@ class KnowledgeService:
             "bm25_hits": [{"chunk_id": chunk.id, "score": score} for chunk, score in hits],
             "dense_hits": [],
             "reranked": [],
+            "low_confidence": len(hits) == 0,
         }
         if fallback_reason:
             details["fallback_reason"] = fallback_reason
@@ -386,7 +387,9 @@ class KnowledgeService:
             if 0 <= index < len(fused_chunks):
                 reranked.append({"index": index, "score": score, "chunk_id": fused_chunks[index].id})
         reranked = reranked[:top_k]
-        results = [fused_chunks[item["index"]].model_copy(update={"score": round(item["score"], 6)}) for item in reranked]
+        filtered = [item for item in reranked if item["score"] >= 0.05]
+        low_confidence = (not filtered) or (max(item["score"] for item in filtered) < 0.2)
+        results = [fused_chunks[item["index"]].model_copy(update={"score": round(item["score"], 6)}) for item in filtered]
         return SearchResponse(
             results=results,
             mode="hybrid",
@@ -394,6 +397,8 @@ class KnowledgeService:
                 "bm25_hits": [{"chunk_id": chunk.id, "score": score} for chunk, score in bm25_hits],
                 "dense_hits": [{"chunk_id": chunk.id, "score": score} for chunk, score in dense_hits],
                 "reranked": reranked,
+                "filtered_out_low_score": len(reranked) - len(filtered),
+                "low_confidence": low_confidence,
             },
         )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -12,6 +13,9 @@ import httpx
 from pydantic import BaseModel
 
 from app.core.config import settings
+
+_TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)
+_FALLBACK_STATUS_CODES = {403, 429, 500, 502, 503, 504}
 
 
 class LLMUsage(BaseModel):
@@ -92,22 +96,31 @@ class QwenLLMClient:
                 payload["temperature"] = temperature
             elif temperature == 0.0:
                 payload["temperature"] = 0.0
-            try:
-                body = await self._post(payload)
-                content = _message_text(body["choices"][0]["message"].get("content", ""))
-                parsed = _extract_json(content)
-                usage = _usage(body.get("usage", {}), started)
-                return parsed, usage
-            except ValueError as exc:
-                last_error = exc
-                if idx + 1 < len(candidates):
-                    continue
-                raise
-            except httpx.HTTPStatusError as exc:
-                last_error = exc
-                if exc.response.status_code in {403, 429, 500, 502, 503, 504} and idx + 1 < len(candidates):
-                    continue
-                raise
+            for transient_attempt in range(2):
+                try:
+                    body = await self._post(payload)
+                    content = _message_text(body["choices"][0]["message"].get("content", ""))
+                    parsed = _extract_json(content)
+                    usage = _usage(body.get("usage", {}), started)
+                    return parsed, usage
+                except _TRANSIENT_ERRORS as exc:
+                    last_error = exc
+                    if transient_attempt == 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                    if idx + 1 < len(candidates):
+                        break
+                    raise
+                except ValueError as exc:
+                    last_error = exc
+                    if idx + 1 < len(candidates):
+                        break
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    last_error = exc
+                    if exc.response.status_code in _FALLBACK_STATUS_CODES and idx + 1 < len(candidates):
+                        break
+                    raise
         assert last_error is not None
         raise last_error
 
@@ -119,44 +132,69 @@ class QwenLLMClient:
         temperature: float = 0.2,
     ) -> AsyncIterator[StreamChunk]:
         self._require_key()
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": list(messages),
-            "enable_thinking": False,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if not model.startswith("kimi-"):
-            payload["temperature"] = temperature
+        candidates = [model, *[m for m in settings.fallback_model_list if m != model]]
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         started = time.perf_counter()
-        last_usage: dict[str, Any] = {}
-        if self.client is not None:
-            context = self.client.stream("POST", self.url, headers=headers, json=payload, timeout=self.timeout)
-        else:
-            owned = httpx.AsyncClient(trust_env=False, timeout=self.timeout)
-            context = owned.stream("POST", self.url, headers=headers, json=payload)
-        try:
-            async with context as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
+        last_error: Exception | None = None
+        for idx, candidate_model in enumerate(candidates):
+            payload: dict[str, Any] = {
+                "model": candidate_model,
+                "messages": list(messages),
+                "enable_thinking": False,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if not candidate_model.startswith("kimi-"):
+                payload["temperature"] = temperature
+            emitted_any = False
+            last_usage: dict[str, Any] = {}
+            for transient_attempt in range(2):
+                owned: httpx.AsyncClient | None = None
+                try:
+                    if self.client is not None:
+                        context = self.client.stream("POST", self.url, headers=headers, json=payload, timeout=self.timeout)
+                    else:
+                        owned = httpx.AsyncClient(trust_env=False, timeout=self.timeout)
+                        context = owned.stream("POST", self.url, headers=headers, json=payload)
+                    async with context as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if not data or data == "[DONE]":
+                                continue
+                            item = json.loads(data)
+                            if item.get("usage"):
+                                last_usage = item["usage"]
+                            choices = item.get("choices") or []
+                            if choices:
+                                delta = _message_text(choices[0].get("delta", {}).get("content", ""))
+                                if delta:
+                                    emitted_any = True
+                                    yield StreamChunk(delta=delta)
+                    yield StreamChunk(usage=_usage(last_usage, started), done=True)
+                    return
+                except _TRANSIENT_ERRORS as exc:
+                    last_error = exc
+                    if emitted_any:
+                        raise
+                    if transient_attempt == 0:
+                        await asyncio.sleep(0.5)
                         continue
-                    data = line[5:].strip()
-                    if not data or data == "[DONE]":
-                        continue
-                    item = json.loads(data)
-                    if item.get("usage"):
-                        last_usage = item["usage"]
-                    choices = item.get("choices") or []
-                    if choices:
-                        delta = _message_text(choices[0].get("delta", {}).get("content", ""))
-                        if delta:
-                            yield StreamChunk(delta=delta)
-        finally:
-            if self.client is None:
-                await owned.aclose()
-        yield StreamChunk(usage=_usage(last_usage, started), done=True)
+                    if idx + 1 < len(candidates):
+                        break
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    last_error = exc
+                    if not emitted_any and exc.response.status_code in _FALLBACK_STATUS_CODES and idx + 1 < len(candidates):
+                        break
+                    raise
+                finally:
+                    if owned is not None:
+                        await owned.aclose()
+        assert last_error is not None
+        raise last_error
 
     async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_key()
@@ -207,10 +245,10 @@ def _extract_json(text: str) -> dict[str, Any]:
         else:
             raise ValueError("LLM response did not contain a JSON object")
     if isinstance(result, list):
-        if len(result) == 1 and isinstance(result[0], dict):
-            result = result[0]
-        elif result and all(isinstance(item, dict) and "tool_name" in item for item in result):
+        if result and all(isinstance(item, dict) and ("tool_name" in item or "tool" in item) for item in result):
             result = {"decision": "execute", "tasks": result, "extracted_entities": {}}
+        elif len(result) == 1 and isinstance(result[0], dict):
+            result = result[0]
         else:
             dict_items = [item for item in result if isinstance(item, dict)]
             if dict_items:

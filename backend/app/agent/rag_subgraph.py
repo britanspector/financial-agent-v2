@@ -24,6 +24,7 @@ class RAGSubgraphResult(BaseModel):
     queries_tried: list[str]
     retrieval_mode: Literal["hybrid", "bm25"]
     sufficient: bool
+    low_confidence: bool = False
     usage: LLMUsage = Field(default_factory=LLMUsage)
     llm_calls: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -35,6 +36,7 @@ class RAGState(TypedDict, total=False):
     retrieval_mode_requested: RetrievalMode
     retrieval_mode: Literal["hybrid", "bm25"]
     chunks: list[dict[str, Any]]
+    low_confidence: bool
     attempts: int
     queries_tried: list[str]
     sufficient: bool
@@ -68,6 +70,7 @@ class RAGSubgraph:
         return {
             "chunks": [item.model_dump(mode="json") for item in response.results],
             "retrieval_mode": response.mode,
+            "low_confidence": bool(response.retrieval_details.get("low_confidence", False)),
             "attempts": state.get("attempts", 0) + 1,
             "queries_tried": [*state.get("queries_tried", []), state["query"]],
         }
@@ -77,17 +80,24 @@ class RAGSubgraph:
             {"chunk_id": chunk["chunk_id"], "title": chunk["title"], "content": chunk["content"]}
             for chunk in state.get("chunks", [])
         ]
+        attempt = state.get("attempts", 1)
+        # On the final allowed attempt with zero relevant chunks, fail fast without wasting an LLM call.
+        if not excerpts and attempt >= 2:
+            return {
+                "sufficient": False,
+                "grade_reason": "no_relevant_chunks_above_confidence_threshold",
+                "suggested_query": None,
+            }
         payload, usage = await self.llm.chat_json(
             [
-                {"role": "system", "content": "Judge whether the evidence sufficiently addresses the query. Return JSON with sufficient, reason, suggested_query."},
-                {"role": "user", "content": str({"query": state["original_query"], "current_query": state["query"], "evidence": excerpts})},
+                {"role": "system", "content": "Judge whether the evidence sufficiently addresses the query. Return JSON with sufficient (bool), reason (str), suggested_query (str or null). If evidence is already reasonably relevant to the domain topic, set sufficient=true rather than over-rewriting."},
+                {"role": "user", "content": str({"query": state["original_query"], "current_query": state["query"], "low_confidence": state.get("low_confidence", False), "evidence": excerpts})},
             ],
             model=settings.qwen_fast_model,
             temperature=0.0,
         )
         grade = RelevanceGrade.model_validate(payload)
         total = LLMUsage.model_validate(state.get("usage", {})) + usage
-        attempt = state.get("attempts", 1)
         source_type = state.get("source_type") or "all"
         call = {
             "stage": "rag_grade",
@@ -108,14 +118,24 @@ class RAGSubgraph:
         }
 
     @staticmethod
-    def _after_grade(state: RAGState) -> str:
-        return "end" if state.get("sufficient", False) or state.get("attempts", 0) >= 2 else "rewrite"
-
-    @staticmethod
-    async def _rewrite(state: RAGState) -> dict[str, Any]:
+    def _next_query(state: RAGState) -> str:
         suggested = (state.get("suggested_query") or "").strip()
         fallback = f"{state['original_query']} {state.get('grade_reason', '')}".strip()
-        return {"query": suggested or fallback}
+        return suggested or fallback
+
+    @classmethod
+    def _after_grade(cls, state: RAGState) -> str:
+        if state.get("sufficient", False) or state.get("attempts", 0) >= 2:
+            return "end"
+        candidate = " ".join(cls._next_query(state).lower().split())
+        tried = {" ".join(q.lower().split()) for q in state.get("queries_tried", [])}
+        if not candidate or candidate in tried:
+            return "end"
+        return "rewrite"
+
+    @classmethod
+    async def _rewrite(cls, state: RAGState) -> dict[str, Any]:
+        return {"query": cls._next_query(state)}
 
     async def run(
         self,
@@ -129,6 +149,7 @@ class RAGSubgraph:
             "query": query,
             "source_type": source_type,
             "retrieval_mode_requested": mode,
+            "low_confidence": False,
             "attempts": 0,
             "queries_tried": [],
             "usage": LLMUsage().model_dump(),
@@ -140,6 +161,7 @@ class RAGSubgraph:
             queries_tried=result.get("queries_tried", []),
             retrieval_mode=result.get("retrieval_mode", "bm25"),
             sufficient=result.get("sufficient", False),
+            low_confidence=bool(result.get("low_confidence", False)),
             usage=LLMUsage.model_validate(result.get("usage", {})),
             llm_calls=result.get("llm_calls", []),
         )

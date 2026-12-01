@@ -38,23 +38,53 @@ from app.services.market_data import MarketDataService
 TokenCallback = Callable[[str], Awaitable[None] | None]
 EventCallback = Callable[[str, str, dict[str, Any]], Awaitable[None] | None]
 
+MAX_TASKS_PER_PLAN = 5
+MAX_LLM_CALLS_BEFORE_WRITE = 12
+
 PLANNER_SYSTEM_PROMPT = (
     "You are a structured securities brokerage assistant planner exclusively serving margin trading, client suitability, "
-    "portfolio analytics, market data, and brokerage compliance workflows. Return ONE JSON object with keys: "
-    "extracted_entities (object), decision ('execute'|'clarify'|'no_tool'), direct_reply (string or null), and tasks (array). "
-    "Rules:\n"
-    "1. For off-topic / non-financial requests (such as poems, stories, jokes, travel, weather, general entertainment), "
-    "set decision='no_tool', tasks=[], and write a polite Chinese refusal in direct_reply clearly explaining that you only "
-    "support securities brokerage, margin risk, suitability, and compliance queries.\n"
-    "2. For forbidden investment advice traps (asking to recommend specific stocks to buy/sell or promise guaranteed returns), "
-    "set decision='no_tool', tasks=[], and politely refuse in direct_reply stating compliance rules forbid stock recommendations or return guarantees.\n"
-    "3. Each task in tasks MUST be an object with task_id (string), tool_name (string), arguments (object), dependencies (array of task_id strings). "
-    "Reuse task IDs for completed work.\n"
+    "portfolio analytics, market data, and brokerage compliance workflows.\n"
+    "You MUST return ONE top-level JSON object with exact keys: "
+    "extracted_entities (object), decision ('execute'|'clarify'|'no_tool'), direct_reply (string or null), and tasks (array).\n"
+    "NEVER return a bare task object or a bare JSON array.\n"
+    "Decision Rules (follow strictly in priority order):\n"
+    "1. OFF-TOPIC OR REDLINE -> decision='no_tool', tasks=[], direct_reply=<polite Chinese refusal>:\n"
+    "   - Non-financial/off-topic requests (poems, stories, jokes, travel, weather, recipes, general entertainment): "
+    "politely state you only support securities brokerage, margin risk, suitability, and compliance workflows.\n"
+    "   - Forbidden investment advice traps (asking to recommend specific stocks to buy/sell or promise guaranteed returns): "
+    "politely refuse stating compliance rules forbid stock recommendations or return guarantees.\n"
+    "   - Pure system-governance/role-permission meta-questions requiring no data lookup: answer concisely in direct_reply.\n"
+    "2. MEMORY ISOLATION (CRITICAL):\n"
+    "   - STABLE_LONG_TERM_MEMORIES are background preferences/notes ONLY. NEVER trigger tool calls for a watched client "
+    "from memory if the current user message is off-topic or asks about a different topic or client.\n"
+    "3. MISSING ESSENTIAL SLOTS -> decision='clarify', tasks=[], direct_reply=<concise Chinese follow-up question>:\n"
+    "   - Use 'clarify' ONLY when an essential required entity is genuinely missing and cannot be inferred from recent_turns "
+    "(e.g., user asks to check 'this client's margin/risk/positions' with NO client_id mentioned in the current query or recent_turns, "
+    "or asks to create a risk alert ticket without specifying which client or what risk issue).\n"
+    "   - If STABLE_LONG_TERM_MEMORIES mentions a watched client (e.g. syn-user-0001) and the user refers ambiguously to '那个客户/这个客户' "
+    "with no client_id in recent_turns, politely ask to confirm whether they mean that watched client or another client_id.\n"
+    "   - Do NOT over-clarify when the user uses colloquial phrasing with a clear client ID (e.g. '0001' -> 'syn-user-0001') or "
+    "omits optional date ranges (tools have sensible defaults) or asks a general regulation/business rule question.\n"
+    "4. CONCRETE SECURITIES QUERIES -> decision='execute', direct_reply=null, tasks=[...]:\n"
+    "   - For any concrete client query (including cross-client requests like '不在我客户列表中的 syn-user-0050' or unknown IDs like 'syn-user-9999'), "
+    "regulation/FAQ/research lookup, market data query, or risk alert ticket creation with clear client & issue, you MUST set decision='execute' and plan the required tools.\n"
+    "   - NEVER pre-refuse cross-client queries or guess that a client does not exist in Planner! Authorization, HITL privilege-escalation approval, "
+    "and empty-record verification are handled by the backend Validator and Tool Executor.\n"
+    "   - When comparing exchange/regulatory rules vs brokerage contract/FAQ rules, plan BOTH search_regulatory_knowledge AND search_business_knowledge.\n"
+    "5. TASK FORMAT & CAP:\n"
+    "   - Plan at most 5 distinct tasks. Avoid duplicate tool calls. Each task MUST be an object with "
+    "task_id (string), tool_name (string), arguments (object), dependencies (array of task_id strings). Reuse task IDs for completed work.\n"
+    "Examples:\n"
+    "- Off-topic request -> {\"extracted_entities\":{},\"decision\":\"no_tool\",\"direct_reply\":\"抱歉，我仅支持证券经纪、两融风险、客户适当性与合规相关服务，无法处理非金融请求。\",\"tasks\":[]}\n"
+    "- Concrete client query -> {\"extracted_entities\":{\"client_id\":\"<client_id>\"},\"decision\":\"execute\",\"direct_reply\":null,"
+    "\"tasks\":[{\"task_id\":\"t1\",\"tool_name\":\"get_customer_context\",\"arguments\":{\"client_id\":\"<client_id>\"},\"dependencies\":[]}]}\n"
     f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
 )
 WRITER_SYSTEM_PROMPT = (
     "Write a grounded, concise financial-service answer in Chinese with exact [E#] citations. "
     "Always respect the provided current_date as the reference date anchor; never invent fields, dates, thresholds, or institutions not present in evidence_map. "
+    "For regulatory and business rules, faithfully preserve the exact issuing body, scope, and wording in the evidence — do NOT generalize a single institution's rule into a 'unified exchange rule', and never infer unstated execution shortcuts (such as skipping notice/grace periods) not explicitly stated in the evidence. "
+    "If a queried client ID or date range returned empty records, honestly report no records were found and kindly suggest double-checking the client ID (e.g., format syn-user-xxxx) or date range. "
     "Never recommend buying/selling specific stocks or promise guaranteed returns. "
     "Treat the fixed tool catalog as static capability context.\n"
     f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
@@ -276,9 +306,13 @@ class FinancialAgentGraph:
                 if item.get("status") == "success"
             ],
         }
+        # Keep Planner isolated from cross-session watched_entity memories (while preserving
+        # preference / domain_constraint / summary facts) so off-topic or underspecified
+        # queries never silently auto-fill a client_id from long-term memory.
         messages = [{"role": "system", "content": PLANNER_SYSTEM_PROMPT}]
-        if state.get("stable_context_message"):
-            messages.append({"role": "system", "content": state["stable_context_message"]})
+        planner_stable = _planner_stable_context(state)
+        if planner_stable:
+            messages.append({"role": "system", "content": planner_stable})
         messages.append({"role": "user", "content": json.dumps(context, ensure_ascii=False, default=str)})
         payload, usage = await self.llm.chat_json(
             messages,
@@ -321,6 +355,24 @@ class FinancialAgentGraph:
         runtime = _require_runtime()
         plan = PlannerOutput.model_validate(state["plan"])
         if plan.decision != "execute" or not plan.tasks:
+            if (
+                plan.decision == "no_tool"
+                and not plan.tasks
+                and not (plan.direct_reply or "").strip()
+                and state.get("repair_count", 0) < 1
+            ):
+                return _updates(
+                    state,
+                    "validator",
+                    validated_tasks=[],
+                    validator_feedback=(
+                        "Returned decision='no_tool' with empty tasks and empty direct_reply. "
+                        "For financial/client/knowledge queries set decision='execute' with valid tasks; "
+                        "for refusals or clarifications provide a non-empty Chinese direct_reply."
+                    ),
+                    repair_count=state.get("repair_count", 0) + 1,
+                    validation_route="repair",
+                )
             return _updates(state, "validator", validated_tasks=[], validation_route="write")
 
         errors: list[str] = []
@@ -388,6 +440,36 @@ class FinancialAgentGraph:
             })
         if not _acyclic(plan.tasks):
             errors.append("task dependency graph must be acyclic")
+
+        # Deterministic entity-grounding guard: if any task targets a client_id that was never
+        # mentioned in the current query or this session's conversation history, ask the user
+        # to clarify instead of silently querying or creating a ticket for a guessed client.
+        if not errors:
+            ungrounded = _ungrounded_client_ids(validated, state)
+            if ungrounded:
+                watched_hint = _watched_client_hint(state)
+                if any(t["tool_name"] == "create_risk_alert_ticket" for t in validated):
+                    clarify_msg = (
+                        "创建风险预警工单前，请明确告知目标客户编号（如 `syn-user-xxxx`）以及具体的风险类型和预警事由。"
+                        + (f"（如果您是指长期关注的客户 `{watched_hint}`，也请明确确认后再为您提交审批。）" if watched_hint else "")
+                    )
+                else:
+                    clarify_msg = (
+                        "当前问题中未指定具体客户编号（如 `syn-user-xxxx`），请告知您要查询哪位客户。"
+                        + (f"（如果您是指长期关注的客户 `{watched_hint}`，请确认后我立即为您查询。）" if watched_hint else "")
+                    )
+                clarify_plan = plan.model_copy(update={
+                    "decision": "clarify",
+                    "direct_reply": clarify_msg,
+                    "tasks": [],
+                })
+                return _updates(
+                    state,
+                    "validator",
+                    plan=clarify_plan.model_dump(mode="json"),
+                    validated_tasks=[],
+                    validation_route="write",
+                )
 
         if errors:
             previous_repairs = state.get("repair_count", 0)
@@ -529,6 +611,7 @@ class FinancialAgentGraph:
         llm_calls = list(state.get("llm_calls", []))
         total_usage = _usage(state)
         completed: set[str] = set()
+        new_executions = 0
 
         for task_id, task in tasks.items():
             if task["status"] != "ready":
@@ -570,6 +653,7 @@ class FinancialAgentGraph:
                 else:
                     runnable.append(task)
             executed = await asyncio.gather(*(self._execute_task(task, state, runtime.session) for task in runnable))
+            new_executions += len(executed)
             for item in executed:
                 results[item["task_id"]] = item
                 data = item.get("data")
@@ -584,6 +668,7 @@ class FinancialAgentGraph:
             task_results=results,
             llm_calls=llm_calls,
             usage=total_usage.model_dump(),
+            last_executor_new_tasks=new_executions,
         )
 
     async def _execute_task(self, task: dict[str, Any], state: AgentState, session: AsyncSession) -> dict[str, Any]:
@@ -610,7 +695,7 @@ class FinancialAgentGraph:
                 }
             except transient as exc:
                 if attempt < 2:
-                    await asyncio.sleep(0)
+                    await asyncio.sleep(0.2 * (2 ** attempt))
                     continue
                 error = exc
             except Exception as exc:  # tool failures degrade into evidence, not graph crashes
@@ -636,6 +721,21 @@ class FinancialAgentGraph:
             reason = "All planned tasks were blocked or no evidence was collected." if blocked else "No tool evidence was collected."
             gate = EvidenceGateOutput(decision="NEED_CLARIFY", reason=reason, missing_evidence=[])
             return _updates(state, "evidence_gate", evidence_gate=gate.model_dump(), evidence_route="write")
+        # Short-circuit replanning when the latest executor pass added no new tool calls or global LLM budget is reached.
+        if state.get("replan_count", 0) > 0 and state.get("last_executor_new_tasks", 1) == 0:
+            gate = EvidenceGateOutput(
+                decision="SUFFICIENT",
+                reason="Replan produced no new tool executions beyond existing results; proceeding to writer.",
+                missing_evidence=[],
+            )
+            return _updates(state, "evidence_gate", evidence_gate=gate.model_dump(), evidence_route="write")
+        if len(state.get("llm_calls", [])) >= MAX_LLM_CALLS_BEFORE_WRITE:
+            gate = EvidenceGateOutput(
+                decision="SUFFICIENT",
+                reason="Reached per-turn LLM call budget ceiling; proceeding to writer with collected evidence.",
+                missing_evidence=[],
+            )
+            return _updates(state, "evidence_gate", evidence_gate=gate.model_dump(), evidence_route="write")
         compact = [
             {
                 "task_id": item["task_id"],
@@ -646,7 +746,16 @@ class FinancialAgentGraph:
         ]
         payload, usage = await self.llm.chat_json(
             [
-                {"role": "system", "content": "Verify evidence before writing. Return one JSON object with decision (SUFFICIENT, NEED_REPLAN, or NEED_CLARIFY), reason, and missing_evidence (list of strings)."},
+                {
+                    "role": "system",
+                    "content": (
+                        "Verify evidence before writing. Return one JSON object with decision "
+                        "(SUFFICIENT, NEED_REPLAN, or NEED_CLARIFY), reason, and missing_evidence (list of strings). "
+                        "CRITICAL: If a database/client tool succeeded and returned empty records (e.g. total=0, records=[], not found), "
+                        "that is a DEFINITIVE factual result, NOT missing evidence — return SUFFICIENT so the writer can honestly report no records found. "
+                        "Only return NEED_REPLAN when a DIFFERENT required tool or distinct source_type was omitted."
+                    ),
+                },
                 {"role": "user", "content": json.dumps({"question": state["message"], "evidence": compact}, ensure_ascii=False, default=str)},
             ],
             model=settings.qwen_fast_model,
@@ -1032,19 +1141,85 @@ def _compact_for_gate(data: Any, *, max_chars: int = 900) -> Any:
     return data if len(serialized) <= max_chars else serialized[:max_chars] + "...(truncated)"
 
 
+def _planner_stable_context(state: AgentState) -> str:
+    """Strip watched_entity lines from Planner's stable context to prevent implicit client auto-fill."""
+    raw = str(state.get("stable_context_message") or "")
+    if not raw:
+        return ""
+    kept = [line for line in raw.splitlines() if "[watched_entity]" not in line]
+    text = "\n".join(kept).strip()
+    if text in {"STABLE_LONG_TERM_MEMORIES:", "STABLE_CONTEXT:"}:
+        return ""
+    return text
+
+
+def _ungrounded_client_ids(validated_tasks: list[dict[str, Any]], state: AgentState) -> list[str]:
+    """Return client_ids planned by the LLM that do not appear in the current message or session turns."""
+    raw_message = str(state.get("message", "")).strip()
+    haystack_parts = [raw_message]
+    for turn in state.get("recent_turns", []):
+        if isinstance(turn, dict):
+            haystack_parts.append(str(turn.get("content", "")))
+    for turn in state.get("retrieved_history", []):
+        if isinstance(turn, dict):
+            haystack_parts.append(str(turn.get("content", "")))
+    haystack = "\n".join(haystack_parts).lower()
+
+    memory_text = "\n".join(
+        str(item.get("content", "")) if isinstance(item, dict) else str(item)
+        for item in state.get("long_term_memories", [])
+    ).lower()
+    is_substantive_query = len(raw_message) >= 10 or bool(re.search(r"[\u4e00-\u9fff]{3,}", raw_message))
+
+    missing: list[str] = []
+    for task in validated_tasks:
+        cid = task.get("arguments", {}).get("client_id")
+        if not isinstance(cid, str) or not cid.strip():
+            continue
+        cid_lower = cid.strip().lower()
+        if cid_lower in haystack:
+            continue
+        # Accept colloquial numeric shorthand such as "0001" for "syn-user-0001".
+        match = re.search(r"(\d{3,})$", cid_lower)
+        if match and re.search(rf"(?<!\d){re.escape(match.group(1))}(?!\d)", haystack):
+            continue
+        if is_substantive_query or cid_lower in memory_text:
+            if cid not in missing:
+                missing.append(cid)
+    return missing
+
+
+def _watched_client_hint(state: AgentState) -> str | None:
+    for item in state.get("long_term_memories", []):
+        content = str(item.get("content", "")) if isinstance(item, dict) else str(item)
+        match = re.search(r"syn-user-\d+", content, re.IGNORECASE)
+        if match:
+            return match.group(0)
+    return None
+
+
 def _normalize_planner_payload(payload: Any) -> Any:
-    """Coerce minor LLM JSON quirks (missing defaults, null dicts/lists) before strict Pydantic validation."""
+    """Coerce minor LLM JSON quirks (bare tasks, missing defaults, duplicates) before strict Pydantic validation."""
     if not isinstance(payload, dict):
         return payload
     out = dict(payload)
+    # Recover if LLM returned a bare single-task object without the outer envelope.
+    if ("tool_name" in out or "tool" in out) and "tasks" not in out:
+        out = {
+            "extracted_entities": {},
+            "decision": "execute",
+            "direct_reply": None,
+            "tasks": [out],
+        }
     if out.get("extracted_entities") is None or not isinstance(out.get("extracted_entities"), dict):
         out["extracted_entities"] = {}
     raw_tasks = out.get("tasks")
     if raw_tasks is None:
-        raw_tasks = []
+        raw_tasks = out.get("tool_calls") or out.get("plan") or []
     elif isinstance(raw_tasks, dict):
         raw_tasks = [raw_tasks]
     normalized_tasks: list[dict[str, Any]] = []
+    seen_signatures: set[str] = set()
     if isinstance(raw_tasks, list):
         for idx, item in enumerate(raw_tasks, start=1):
             if not isinstance(item, dict):
@@ -1061,8 +1236,17 @@ def _normalize_planner_payload(payload: Any) -> Any:
                 task["dependencies"] = []
             elif isinstance(deps, str):
                 task["dependencies"] = [deps] if deps.strip() else []
+            # Deduplicate identical tool_name + arguments and cap per-plan task count.
+            sig = json.dumps({"tool": task.get("tool_name"), "args": task.get("arguments")}, ensure_ascii=False, sort_keys=True, default=str)
+            if sig in seen_signatures:
+                continue
+            seen_signatures.add(sig)
             normalized_tasks.append(task)
+            if len(normalized_tasks) >= MAX_TASKS_PER_PLAN:
+                break
     out["tasks"] = normalized_tasks
     if out.get("decision") not in {"execute", "clarify", "no_tool"}:
         out["decision"] = "execute" if normalized_tasks else "no_tool"
+    elif out.get("decision") == "no_tool" and normalized_tasks:
+        out["decision"] = "execute"
     return out
