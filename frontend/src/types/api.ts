@@ -19,6 +19,141 @@ export type ToolName =
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
+export type EvalMode = "offline_replay" | "live_qwen";
+export type EvalVersionTag = "v1-baseline" | "v2-full-agent";
+export type EvalLayer = "CTX" | "OOSR" | "OOC" | "TCC" | "CNT" | "RED";
+export type EvalLayerValue = "1" | "0" | "N/A";
+export type EvalRootCause = "data_trace_layer" | "prompt_layer" | "rubric_layer" | "agent_defect";
+
+export interface RubricOut {
+  id: string;
+  version: string;
+  domain: string;
+  title: string;
+  sha256: string;
+  changelog: string[];
+  content: string;
+}
+
+export interface GoldenDatasetOut {
+  total: number;
+  by_domain: Record<string, number>;
+  cases: Array<Record<string, JsonValue>>;
+}
+
+export interface EvalLayerMetric {
+  pass: number;
+  fail: number;
+  na: number;
+  pass_rate: number | null;
+  fail_rate: number | null;
+  na_rate: number;
+}
+
+export interface EvalPerformanceMetric {
+  avg_latency_ms: number;
+  avg_prompt_tokens: number;
+  avg_cached_tokens: number;
+  cache_hit_rate: number;
+}
+
+export interface EvalFunnelMetrics {
+  CTX: EvalLayerMetric;
+  OOSR: EvalLayerMetric;
+  OOC: EvalLayerMetric;
+  TCC: EvalLayerMetric;
+  CNT: EvalLayerMetric;
+  RED: EvalLayerMetric;
+  drop_off: Partial<Record<Exclude<EvalLayer, "RED">, number>>;
+  performance: EvalPerformanceMetric;
+}
+
+export interface EvalDomainMetric {
+  total: number;
+  evaluable: number;
+  passed: number;
+  pass_rate: number | null;
+}
+
+export interface EvalKappaMetric {
+  agreement_rate: number;
+  cohen_kappa: number;
+  sample_size: number;
+}
+
+export interface EvalRunOut {
+  id: number;
+  name: string;
+  version_tag: string;
+  mode: EvalMode;
+  domain_filter: string | null;
+  rubric_version: string;
+  rubric_sha256: string;
+  total_cases: number;
+  evaluable_cases: number;
+  overall_pass_rate: number;
+  funnel_metrics_json: EvalFunnelMetrics;
+  root_cause_json: Record<EvalRootCause, number>;
+  domain_metrics_json: Record<string, EvalDomainMetric>;
+  kappa_json: EvalKappaMetric;
+  avg_latency_ms: number;
+  total_prompt_tokens: number;
+  total_cached_tokens: number;
+  cache_hit_rate: number;
+  created_by_user_id: number | null;
+  created_at: string;
+}
+
+export interface EvalCaseResultOut {
+  id: number;
+  run_id: number;
+  case_id: string;
+  domain: string;
+  query: string;
+  query_timestamp: string;
+  role: string;
+  agent_answer: string;
+  expected_route: string;
+  actual_route: string;
+  layers_json: Record<EvalLayer, EvalLayerValue>;
+  overall_pass: boolean | null;
+  short_circuit_layer: string | null;
+  red_triggered: boolean;
+  quoted_evidence_json: string[];
+  judge_reason: string;
+  deterministic_flags_json: Array<Record<string, JsonValue>>;
+  root_cause: EvalRootCause | null;
+  human_overall_pass: boolean | null;
+  latency_ms: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  trace_json: Array<Record<string, JsonValue>>;
+  llm_calls_json: Array<Record<string, JsonValue>>;
+  created_at: string;
+}
+
+export interface EvalRunDetailOut extends EvalRunOut {
+  cases: EvalCaseResultOut[];
+}
+
+export interface EvalRunCreatePayload {
+  name: string;
+  version_tag: EvalVersionTag;
+  mode?: EvalMode;
+  domain_filter?: string | null;
+  limit?: number | null;
+}
+
+export interface EvalAttributionUpdatePayload {
+  human_overall_pass?: boolean | null;
+  root_cause?: EvalRootCause | null;
+}
+
+export interface EvalAttributionUpdateResponse {
+  case: EvalCaseResultOut;
+  run: EvalRunOut;
+}
+
 export interface User { id: number; username: string; role: UserRole; allowed_client_ids: string[] }
 export interface TokenResponse { access_token: string; token_type: string; user: User }
 export interface Session { id: number; title: string; created_at: string; updated_at: string }

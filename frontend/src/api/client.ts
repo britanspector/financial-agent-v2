@@ -1,5 +1,5 @@
 import { useAuthStore } from "@/stores/useAuthStore";
-import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, UserMemoryItem } from "@/types/api";
+import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -49,4 +49,15 @@ export function updateMemory(id: number, payload: MemoryUpdatePayload): Promise<
 }
 export function deleteMemory(id: number): Promise<{ deleted: boolean }> {
   return apiFetch<{ deleted: boolean }>(`/api/memories/${id}`, { method: "DELETE" });
+}
+
+export function listEvalRubrics(): Promise<RubricOut[]> { return apiFetch<RubricOut[]>("/api/evals/rubrics"); }
+export function getEvalDataset(): Promise<GoldenDatasetOut> { return apiFetch<GoldenDatasetOut>("/api/evals/dataset"); }
+export function listEvalRuns(): Promise<EvalRunOut[]> { return apiFetch<EvalRunOut[]>("/api/evals/runs"); }
+export function getEvalRun(runId: number): Promise<EvalRunDetailOut> { return apiFetch<EvalRunDetailOut>(`/api/evals/runs/${runId}`); }
+export function createEvalRun(payload: EvalRunCreatePayload): Promise<EvalRunDetailOut> {
+  return apiFetch<EvalRunDetailOut>("/api/evals/runs", { method: "POST", body: JSON.stringify(payload) });
+}
+export function updateEvalCaseAttribution(caseResultId: number, payload: EvalAttributionUpdatePayload): Promise<EvalAttributionUpdateResponse> {
+  return apiFetch<EvalAttributionUpdateResponse>(`/api/evals/cases/${caseResultId}/attribution`, { method: "PATCH", body: JSON.stringify(payload) });
 }
