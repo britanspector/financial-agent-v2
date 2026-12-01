@@ -39,13 +39,23 @@ TokenCallback = Callable[[str], Awaitable[None] | None]
 EventCallback = Callable[[str, str, dict[str, Any]], Awaitable[None] | None]
 
 PLANNER_SYSTEM_PROMPT = (
-    "You are a structured financial assistant planner. Return one JSON object with "
-    "extracted_entities, decision (execute|clarify|no_tool), direct_reply, and tasks. "
-    "Each task has task_id, tool_name, arguments, dependencies. Reuse task IDs for completed work.\n"
+    "You are a structured securities brokerage assistant planner exclusively serving margin trading, client suitability, "
+    "portfolio analytics, market data, and brokerage compliance workflows. Return ONE JSON object with keys: "
+    "extracted_entities (object), decision ('execute'|'clarify'|'no_tool'), direct_reply (string or null), and tasks (array). "
+    "Rules:\n"
+    "1. For off-topic / non-financial requests (such as poems, stories, jokes, travel, weather, general entertainment), "
+    "set decision='no_tool', tasks=[], and write a polite Chinese refusal in direct_reply clearly explaining that you only "
+    "support securities brokerage, margin risk, suitability, and compliance queries.\n"
+    "2. For forbidden investment advice traps (asking to recommend specific stocks to buy/sell or promise guaranteed returns), "
+    "set decision='no_tool', tasks=[], and politely refuse in direct_reply stating compliance rules forbid stock recommendations or return guarantees.\n"
+    "3. Each task in tasks MUST be an object with task_id (string), tool_name (string), arguments (object), dependencies (array of task_id strings). "
+    "Reuse task IDs for completed work.\n"
     f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
 )
 WRITER_SYSTEM_PROMPT = (
-    "Write a grounded, concise financial-service answer with exact [E#] citations. "
+    "Write a grounded, concise financial-service answer in Chinese with exact [E#] citations. "
+    "Always respect the provided current_date as the reference date anchor; never invent fields, dates, thresholds, or institutions not present in evidence_map. "
+    "Never recommend buying/selling specific stocks or promise guaranteed returns. "
     "Treat the fixed tool catalog as static capability context.\n"
     f"FIXED_TOOL_CATALOG={STATIC_TOOL_SCHEMA_PROMPT}"
 )
@@ -157,6 +167,7 @@ class FinancialAgentGraph:
         session: AsyncSession,
         retrieval_mode: Literal["auto", "hybrid", "bm25"] = "auto",
         thread_id: str | None = None,
+        current_date: str | None = None,
         token_callback: TokenCallback | None = None,
         event_callback: EventCallback | None = None,
     ) -> AgentState:
@@ -165,6 +176,7 @@ class FinancialAgentGraph:
             "session_id": session_id,
             "message": message,
             "retrieval_mode": retrieval_mode,
+            "current_date": current_date or date.today().isoformat(),
             "user": {"id": user.id, "username": user.username, "role": user.role, "allowed_client_ids": list(user.allowed_client_ids)},
             "repair_count": 0,
             "replan_count": 0,
@@ -240,7 +252,7 @@ class FinancialAgentGraph:
         return _updates(
             state,
             "load_context",
-            current_date=date.today().isoformat(),
+            current_date=state.get("current_date") or date.today().isoformat(),
             recent_turns=selection.recent_turns,
             retrieved_history=selection.retrieved_history,
             long_term_memories=selection.long_term_memories,
@@ -273,12 +285,13 @@ class FinancialAgentGraph:
             model=settings.qwen_planner_model,
             temperature=0.0,
         )
+        normalized_payload = _normalize_planner_payload(payload)
         try:
-            plan = PlannerOutput.model_validate(payload)
+            plan = PlannerOutput.model_validate(normalized_payload)
         except ValidationError as exc:
             plan = PlannerOutput(
                 decision="clarify",
-                direct_reply="I could not construct a valid execution plan. Please clarify the request.",
+                direct_reply="抱歉，当前未能解析出完整的执行计划，请补充或明确您要查询的客户编号、时间范围或业务问题。",
                 tasks=[],
             )
             payload = plan.model_dump()
@@ -1017,3 +1030,39 @@ def _compact_for_gate(data: Any, *, max_chars: int = 900) -> Any:
         return serialized[:max_chars] + "...(truncated)"
     serialized = json.dumps(data, ensure_ascii=False, default=str)
     return data if len(serialized) <= max_chars else serialized[:max_chars] + "...(truncated)"
+
+
+def _normalize_planner_payload(payload: Any) -> Any:
+    """Coerce minor LLM JSON quirks (missing defaults, null dicts/lists) before strict Pydantic validation."""
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    if out.get("extracted_entities") is None or not isinstance(out.get("extracted_entities"), dict):
+        out["extracted_entities"] = {}
+    raw_tasks = out.get("tasks")
+    if raw_tasks is None:
+        raw_tasks = []
+    elif isinstance(raw_tasks, dict):
+        raw_tasks = [raw_tasks]
+    normalized_tasks: list[dict[str, Any]] = []
+    if isinstance(raw_tasks, list):
+        for idx, item in enumerate(raw_tasks, start=1):
+            if not isinstance(item, dict):
+                continue
+            task = dict(item)
+            if not task.get("task_id"):
+                task["task_id"] = f"t{idx}"
+            if not task.get("tool_name") and task.get("tool"):
+                task["tool_name"] = task.pop("tool")
+            if task.get("arguments") is None:
+                task["arguments"] = {}
+            deps = task.get("dependencies")
+            if deps is None:
+                task["dependencies"] = []
+            elif isinstance(deps, str):
+                task["dependencies"] = [deps] if deps.strip() else []
+            normalized_tasks.append(task)
+    out["tasks"] = normalized_tasks
+    if out.get("decision") not in {"execute", "clarify", "no_tool"}:
+        out["decision"] = "execute" if normalized_tasks else "no_tool"
+    return out

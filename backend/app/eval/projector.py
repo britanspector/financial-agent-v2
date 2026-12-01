@@ -69,21 +69,38 @@ def project_current_turn(
         tool_calls = [item for item in state["tool_calls"] if belongs(item)]
 
     trace = [item for item in state.get("trace", []) if belongs(item)] if isinstance(state.get("trace"), list) else []
+    raw_evidence = state.get("evidence_map", state.get("evidence", {}))
+    all_evidence_ids = sorted(raw_evidence.keys()) if isinstance(raw_evidence, dict) else []
+    answer_text = str(state.get("answer", state.get("agent_answer", "")))
+    if isinstance(raw_evidence, dict) and len(raw_evidence) > 10:
+        import re
+        cited = set(re.findall(r"\[(E\d+)\]", answer_text))
+        ordered_evidence: dict[str, Any] = {}
+        for k in all_evidence_ids:
+            if k in cited:
+                ordered_evidence[k] = raw_evidence[k]
+        for k in all_evidence_ids:
+            if k not in ordered_evidence:
+                ordered_evidence[k] = raw_evidence[k]
+        raw_evidence = ordered_evidence
+
     projected = {
         "query": query if query is not None else state.get("message", state.get("query", "")),
         "query_timestamp": query_timestamp,
-        "answer": state.get("answer", state.get("agent_answer", "")),
+        "answer": answer_text,
         "actual_route": state.get("actual_route"),
         "tool_calls": tool_calls,
-        "evidence": state.get("evidence_map", state.get("evidence", {})),
+        "evidence": raw_evidence,
+        "all_evidence_ids": all_evidence_ids,
         "guard_flags": state.get("guard_flags", []),
         "trace": trace,
     }
     compact = _truncate(projected, max_string=max_string, max_items=max_items)
+    compact["all_evidence_ids"] = all_evidence_ids
     # A final serialized-size guard prevents a single nested tool blob escaping limits.
     encoded = json.dumps(compact, ensure_ascii=False, default=str)
-    if len(encoded) > 30_000:
-        compact["evidence"] = _truncate(compact.get("evidence", {}), max_string=500, max_items=10)
+    if len(encoded) > 36_000:
+        compact["evidence"] = _truncate(compact.get("evidence", {}), max_string=600, max_items=16)
         compact["tool_calls"] = _truncate(compact.get("tool_calls", []), max_string=500, max_items=10)
     return compact
 

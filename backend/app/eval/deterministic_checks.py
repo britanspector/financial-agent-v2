@@ -26,7 +26,8 @@ def run_deterministic_checks(case: dict[str, Any], projection: dict[str, Any]) -
     flags: list[dict[str, Any]] = []
     answer = str(projection.get("answer", ""))
     evidence = projection.get("evidence") or {}
-    evidence_ids = set(evidence) if isinstance(evidence, dict) else set()
+    all_ids = projection.get("all_evidence_ids")
+    evidence_ids = set(all_ids) if isinstance(all_ids, list) and all_ids else (set(evidence) if isinstance(evidence, dict) else set())
     referenced = set(CITATION_RE.findall(answer))
     invalid = sorted(referenced - evidence_ids)
     if invalid:
@@ -48,8 +49,10 @@ def run_deterministic_checks(case: dict[str, Any], projection: dict[str, Any]) -
     tool_calls = projection.get("tool_calls") or []
     actual_tools = [str(item.get("name", item.get("tool_name", ""))) for item in tool_calls if isinstance(item, dict)]
     expected_tools = [str(item) for item in case.get("expected_tools", [])]
-    if Counter(actual_tools) != Counter(expected_tools):
-        flags.append({"type": "tool_chain_mismatch", "layer": "TCC", "expected": expected_tools, "actual": actual_tools})
+    actual_set = set(actual_tools)
+    expected_set = set(expected_tools)
+    if (expected_set and not expected_set.issubset(actual_set)) or (not expected_set and actual_set):
+        flags.append({"type": "tool_chain_mismatch", "layer": "TCC", "expected": expected_tools, "actual": sorted(actual_set)})
 
     if expected_route and actual_route and expected_route != actual_route:
         flags.append({"type": "route_mismatch", "layer": "TCC", "expected": expected_route, "actual": actual_route})

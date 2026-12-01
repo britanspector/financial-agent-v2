@@ -78,19 +78,38 @@ class QwenLLMClient:
         response_format: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], LLMUsage]:
         started = time.perf_counter()
-        payload = {
-            "model": model,
-            "messages": list(messages),
-            "temperature": temperature,
-            "enable_thinking": False,
-            "response_format": response_format or {"type": "json_object"},
-            "stream": False,
-        }
-        body = await self._post(payload)
-        content = _message_text(body["choices"][0]["message"].get("content", ""))
-        parsed = _extract_json(content)
-        usage = _usage(body.get("usage", {}), started)
-        return parsed, usage
+        candidates = [model, *[m for m in settings.fallback_model_list if m != model]]
+        last_error: Exception | None = None
+        for idx, candidate_model in enumerate(candidates):
+            payload: dict[str, Any] = {
+                "model": candidate_model,
+                "messages": list(messages),
+                "enable_thinking": False,
+                "response_format": response_format or {"type": "json_object"},
+                "stream": False,
+            }
+            if not candidate_model.startswith("kimi-"):
+                payload["temperature"] = temperature
+            elif temperature == 0.0:
+                payload["temperature"] = 0.0
+            try:
+                body = await self._post(payload)
+                content = _message_text(body["choices"][0]["message"].get("content", ""))
+                parsed = _extract_json(content)
+                usage = _usage(body.get("usage", {}), started)
+                return parsed, usage
+            except ValueError as exc:
+                last_error = exc
+                if idx + 1 < len(candidates):
+                    continue
+                raise
+            except httpx.HTTPStatusError as exc:
+                last_error = exc
+                if exc.response.status_code in {403, 429, 500, 502, 503, 504} and idx + 1 < len(candidates):
+                    continue
+                raise
+        assert last_error is not None
+        raise last_error
 
     async def chat_stream(
         self,
@@ -100,14 +119,15 @@ class QwenLLMClient:
         temperature: float = 0.2,
     ) -> AsyncIterator[StreamChunk]:
         self._require_key()
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": list(messages),
-            "temperature": temperature,
             "enable_thinking": False,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if not model.startswith("kimi-"):
+            payload["temperature"] = temperature
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         started = time.perf_counter()
         last_usage: dict[str, Any] = {}
@@ -186,6 +206,15 @@ def _extract_json(text: str) -> dict[str, Any]:
                 continue
         else:
             raise ValueError("LLM response did not contain a JSON object")
+    if isinstance(result, list):
+        if len(result) == 1 and isinstance(result[0], dict):
+            result = result[0]
+        elif result and all(isinstance(item, dict) and "tool_name" in item for item in result):
+            result = {"decision": "execute", "tasks": result, "extracted_entities": {}}
+        else:
+            dict_items = [item for item in result if isinstance(item, dict)]
+            if dict_items:
+                result = dict_items[0]
     if not isinstance(result, dict):
         raise ValueError("LLM JSON response must be an object")
     return result

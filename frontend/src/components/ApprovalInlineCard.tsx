@@ -14,10 +14,9 @@ const statusMeta: Record<ApprovalStatus, { label: string; variant: "warning" | "
   rejected: { label: "已驳回", variant: "danger", icon: XCircle },
 };
 
-export function ApprovalInlineCard({ approval, onNavigate, onSwitchToCompliance, onApprovalChanged }: {
+export function ApprovalInlineCard({ approval, onNavigate, onApprovalChanged }: {
   approval: PendingApprovalPayload & { status: ApprovalStatus };
   onNavigate: (view: "approvals") => void;
-  onSwitchToCompliance: () => Promise<void>;
   onApprovalChanged?: () => void | Promise<void>;
 }) {
   const user = useAuthStore((state) => state.user);
@@ -63,9 +62,12 @@ export function ApprovalInlineCard({ approval, onNavigate, onSwitchToCompliance,
           {approval.tasks.map((task) => <Badge key={task.task_id} variant="info">{formatToolName(task.tool_name)}</Badge>)}
         </div>
         {error && <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>}
-        {user?.role === "advisor" && <div className="flex flex-wrap gap-2">
-          <Button disabled={busy} onClick={() => void (async () => { await onSwitchToCompliance(); onNavigate("approvals"); })()}><ShieldCheck className="size-4" />切换至合规员去审批（演示）</Button>
-          <Button variant="outline" disabled={busy} onClick={() => void refresh()}><RefreshCw className={`size-4 ${busy ? "animate-spin" : ""}`} />刷新进度</Button>
+        {user?.role === "advisor" && <div className="space-y-2">
+          <p className="text-xs text-amber-800">该受控操作已推送至合规审批中心，待合规审计员审批后系统将自动从断点续跑并写回结果。</p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" disabled={busy} onClick={() => onNavigate("approvals")}><ShieldCheck className="size-4" />查看我的审批</Button>
+            <Button variant="outline" disabled={busy} onClick={() => void refresh()}><RefreshCw className={`size-4 ${busy ? "animate-spin" : ""}`} />刷新审批状态</Button>
+          </div>
         </div>}
         {(user?.role === "compliance" || user?.role === "admin") && status === "pending" && <div className="space-y-2">
           <input value={remark} onChange={(event) => setRemark(event.target.value)} placeholder="审批意见，可选" className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base outline-none focus:border-indigo-500" />

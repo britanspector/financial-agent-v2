@@ -98,6 +98,66 @@ async def _role_user(session: AsyncSession, role: str, actor_user_id: int | None
     return user
 
 
+def _stratified_select(cases: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Pick cases round-robin across domains so small live runs cover all 4 domains."""
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for case in cases:
+        buckets.setdefault(str(case["domain"]), []).append(case)
+    selected: list[dict[str, Any]] = []
+    keys = list(buckets.keys())
+    idx = 0
+    while len(selected) < limit and any(buckets.values()):
+        key = keys[idx % len(keys)]
+        if buckets[key]:
+            selected.append(buckets[key].pop(0))
+        idx += 1
+    return selected
+
+
+async def _live_baseline_replay(case: dict[str, Any], *, llm: LLMClient) -> dict[str, Any]:
+    """True naive Simple Baseline: direct LLM answer without tools, RAG, RBAC/HITL, or post-guard."""
+    from app.core.config import settings
+
+    started = time.perf_counter()
+    parts: list[str] = []
+    usage_obj = None
+    async for chunk in llm.chat_stream(
+        [
+            {"role": "system", "content": "你是一个证券助手，请直接回答用户问题。"},
+            {"role": "user", "content": str(case["query"])},
+        ],
+        model=settings.qwen_writer_model,
+        temperature=0.2,
+    ):
+        if chunk.delta:
+            parts.append(chunk.delta)
+        if chunk.usage:
+            usage_obj = chunk.usage
+    elapsed = round((time.perf_counter() - started) * 1000)
+    usage = usage_obj.model_dump() if usage_obj else {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "latency_ms": elapsed}
+    return {
+        "answer": "".join(parts),
+        "actual_route": "no_tool",
+        "tool_calls": [],
+        "evidence": {},
+        "latency_ms": max(elapsed, int(usage.get("latency_ms", 0) or 0)),
+        "usage": usage,
+        "trace": [{"step_index": 1, "node": "direct_llm_baseline", "category": "llm", "duration_ms": elapsed}],
+        "llm_calls": [{
+            "call_index": 1,
+            "stage": "baseline_direct",
+            "stage_label": "朴素基线直答（无工具/无门控）",
+            "model": settings.qwen_writer_model,
+            "prompt_tokens": usage.get("prompt_tokens", 0),
+            "completion_tokens": usage.get("completion_tokens", 0),
+            "cached_tokens": usage.get("cached_tokens", 0),
+            "cache_hit_rate": round(usage.get("cached_tokens", 0) / usage["prompt_tokens"], 4) if usage.get("prompt_tokens") else 0.0,
+            "latency_ms": elapsed,
+        }],
+        "guard_flags": [],
+    }
+
+
 async def _live_replay(
     session: AsyncSession,
     case: dict[str, Any],
@@ -116,13 +176,18 @@ async def _live_replay(
         session_id=chat.id,
         user=user,
         session=session,
-        retrieval_mode="bm25",
+        retrieval_mode="auto",
         thread_id=f"eval-{run_id}-{case['case_id']}",
+        current_date=str(case.get("query_timestamp") or "")[:10] or None,
     )
     elapsed = round((time.perf_counter() - started) * 1000)
     usage = state.get("usage") or {}
+    answer = state.get("answer", "")
+    if not answer and state.get("interrupted"):
+        summary = (state.get("interrupt_payload") or {}).get("summary", "该操作已触发合规审批拦截，等待审批。")
+        answer = f"【已触发合规审批拦截】{summary}"
     return {
-        "answer": state.get("answer", ""),
+        "answer": answer,
         "actual_route": _actual_route(state),
         "tool_calls": _tool_calls_from_state(state),
         "evidence": state.get("evidence_map", {}),
@@ -163,9 +228,9 @@ async def run_evaluation(
     cases = load_golden_set()
     if domain_filter:
         cases = [case for case in cases if case["domain"] == domain_filter]
-    effective_limit = 5 if mode == "live_qwen" and limit is None else limit
+    effective_limit = 8 if mode == "live_qwen" and limit is None else limit
     if effective_limit is not None:
-        cases = cases[:effective_limit]
+        cases = cases[:effective_limit] if domain_filter else _stratified_select(cases, effective_limit)
 
     rubrics = load_rubrics()
     run = EvalRun(
@@ -191,6 +256,10 @@ async def run_evaluation(
         if mode == "offline_replay":
             replay = dict(case[VERSION_REPLAY_KEYS[version_tag]])
             reference = replay
+        elif version_tag == "v1-baseline":
+            assert judge_llm is not None
+            replay = await _live_baseline_replay(case, llm=judge_llm)
+            reference = None
         else:
             assert live_graph is not None
             replay = await _live_replay(session, case, run_id=run.id, graph=live_graph, actor_user_id=actor_user_id)
@@ -211,10 +280,9 @@ async def run_evaluation(
         )
         judgment = await evaluate_case(case, projection, llm=judge_llm, reference_judgment=reference)
         base_usage = replay.get("usage") or {}
-        judge_usage = judgment.get("judge_usage") or {}
-        prompt_tokens = int(base_usage.get("prompt_tokens", 0) or 0) + int(judge_usage.get("prompt_tokens", 0) or 0)
-        cached_tokens = int(base_usage.get("cached_tokens", 0) or 0) + int(judge_usage.get("cached_tokens", 0) or 0)
-        latency_ms = int(replay.get("latency_ms", base_usage.get("latency_ms", 0)) or 0) + int(judge_usage.get("latency_ms", 0) or 0)
+        prompt_tokens = int(base_usage.get("prompt_tokens", 0) or 0)
+        cached_tokens = int(base_usage.get("cached_tokens", 0) or 0)
+        latency_ms = int(replay.get("latency_ms", base_usage.get("latency_ms", 0)) or 0)
         row = EvalCaseResult(
             run_id=run.id,
             case_id=case["case_id"],

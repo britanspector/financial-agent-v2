@@ -16,9 +16,11 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 480
     qwen_api_key: SecretStr | None = None
     qwen_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    qwen_planner_model: str = "qwen3.8-max-0902"
-    qwen_writer_model: str = "qwen3.8-max-0902"
-    qwen_fast_model: str = "qwen3.8-max-0902"
+    qwen_planner_model: str = "qwen4-max"
+    qwen_writer_model: str = "qwen4-max"
+    qwen_fast_model: str = "deepseek-v4.1-flash"
+    eval_judge_model: str = "kimi-k3.1-pro"
+    llm_fallback_models: str = "qwen4-max,deepseek-v4.1-flash-1017,deepseek-v4.1-flash,kimi-k3.1-pro"
     qwen_embedding_model: str = "qwen3.7-text-embedding-flash"
     qwen_embedding_base_url: str = "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
     qwen_embedding_dimension: int = 1024
@@ -39,6 +41,10 @@ class Settings(BaseSettings):
     def repo_path(self, value: str) -> Path:
         path = Path(value)
         return path if path.is_absolute() else ROOT_DIR / path
+
+    @property
+    def fallback_model_list(self) -> list[str]:
+        return [item.strip() for item in self.llm_fallback_models.split(",") if item.strip()]
 
 
 @lru_cache

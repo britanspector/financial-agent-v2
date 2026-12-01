@@ -16,10 +16,9 @@ const scenarios = [
   { title: "混合检索 + 重排合规问答", tag: "监管问答", prompt: "维持担保比例低于预警线的监管规则与处置流程是什么？请使用混合检索与重排，给出清晰步骤并逐项引用证据。", icon: Database },
 ] as const;
 
-export function ChatPanel({ isDeveloperMode, onNavigate, onSwitchToCompliance, onApprovalChanged }: {
+export function ChatPanel({ isDeveloperMode, onNavigate, onApprovalChanged }: {
   isDeveloperMode: boolean;
   onNavigate: (view: "approvals") => void;
-  onSwitchToCompliance: () => Promise<void>;
   onApprovalChanged?: () => void | Promise<void>;
 }) {
   const { messages, isStreaming, streamingAnswer, liveNodes, sendMessage, stopStreaming, error } = useChatStore();
@@ -64,7 +63,7 @@ export function ChatPanel({ isDeveloperMode, onNavigate, onSwitchToCompliance, o
                   {!approval && <div className={cn("rounded-2xl", assistant ? "border border-slate-200 bg-white px-5 py-4 shadow-sm" : "bg-slate-800 px-4 py-3 text-white")}>
                     {assistant ? <MessageContent content={message.content} messageId={message.id} /> : <p className="whitespace-pre-wrap text-sm leading-6">{message.content}</p>}
                   </div>}
-                  {approval && <ApprovalInlineCard approval={approval} onNavigate={onNavigate} onSwitchToCompliance={onSwitchToCompliance} onApprovalChanged={onApprovalChanged} />}
+                  {approval && <ApprovalInlineCard approval={approval} onNavigate={onNavigate} onApprovalChanged={onApprovalChanged} />}
                   {assistant && trace && trace.length > 0 && <div className="mt-2"><AgentTimeline nodes={trace} defaultOpen={false} isDeveloperMode={isDeveloperMode} /></div>}
                   {assistant && !approval && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     {isDeveloperMode && metadata.usage && <Badge>输入 {(metadata.usage.prompt_tokens ?? 0).toLocaleString("zh-CN")} tokens · 输出 {(metadata.usage.completion_tokens ?? 0).toLocaleString("zh-CN")} tokens · Cache {(cacheRate * 100).toFixed(1)}%</Badge>}

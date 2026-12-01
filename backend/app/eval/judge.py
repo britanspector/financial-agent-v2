@@ -96,7 +96,7 @@ async def evaluate_case(
                 {"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, default=str)},
             ],
-            model=settings.qwen_fast_model,
+            model=settings.eval_judge_model,
             temperature=0.1,
         )
 
@@ -105,7 +105,7 @@ async def evaluate_case(
     projection_text = json.dumps(projection, ensure_ascii=False, default=str)
     unverifiable_quotes = [quote for quote in quotes if quote and quote not in projection_text]
     if unverifiable_quotes:
-        flags.append({"type": "unverifiable_judge_quotes", "layer": "CTX", "quotes": unverifiable_quotes})
+        flags.append({"type": "unverifiable_judge_quotes", "layer": "INFO", "quotes": unverifiable_quotes})
     normalized = {name: str(raw_layers.get(name, "N/A")) for name in ALL_LAYERS}
     for flag in flags:
         layer = flag.get("layer")

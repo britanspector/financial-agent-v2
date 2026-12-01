@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Clock3, RefreshCw, RotateCcw, ShieldCheck, XCircle } from "lucide-react";
+import { CheckCircle2, Clock3, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import { decideApproval, listApprovals } from "@/api/client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,7 +18,7 @@ function readableArguments(task: ApprovalTask) {
   return Object.entries(task.arguments).map(([key, value]) => `${argumentLabels[key] ?? "业务参数"}：${valueLabels[String(value)] ?? String(value)}`);
 }
 
-export function ApprovalsPage({ onPendingCount, onSwitchToAdvisor }: { onPendingCount: (count: number) => void; onSwitchToAdvisor: (sessionId: number | null) => Promise<void> }) {
+export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: number) => void }) {
   const user = useAuthStore((state) => state.user);
   const [filter, setFilter] = useState<Filter>("pending");
   const [items, setItems] = useState<ApprovalItem[]>([]);
@@ -58,7 +58,7 @@ export function ApprovalsPage({ onPendingCount, onSwitchToAdvisor }: { onPending
         <div className="mb-6 flex flex-wrap items-start justify-between gap-4"><div><div className="flex items-center gap-2"><h2 className="text-xl font-semibold text-slate-900">{user?.role === "advisor" ? "我的审批" : "合规审批中心"}</h2><Badge variant={pendingCount ? "danger" : "success"}>{pendingCount} 笔待审批</Badge></div><p className="mt-1 text-sm text-slate-500">审批后将从 PostgreSQL 检查点自动续跑原业务任务。</p></div><Button variant="outline" onClick={() => void load()} disabled={loading}><RefreshCw className={cn("size-4", loading && "animate-spin")} />刷新</Button></div>
         <div className="mb-5 flex flex-wrap gap-2">{filters.map((item) => <button key={item.id} type="button" onClick={() => setFilter(item.id)} className={cn("rounded-full border px-4 py-2 text-sm font-medium", filter === item.id ? "border-teal-700 bg-teal-700 text-white" : "border-slate-200 bg-white text-slate-600 hover:border-teal-300")}>{item.label}</button>)}</div>
         {error && <p className="mb-4 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{error}</p>}
-        {preview && <div className="mb-5 rounded-2xl border border-indigo-200 bg-indigo-50 p-5"><div className="flex items-center gap-2"><ShieldCheck className="size-5 text-indigo-700" /><h3 className="font-semibold text-indigo-950">续跑结果预览</h3><Badge variant="success">{Object.keys(preview.evidence).length} 条证据</Badge></div><p className="mt-3 line-clamp-4 whitespace-pre-wrap text-sm leading-6 text-indigo-900">{preview.answer || "审批决定已记录，原任务已完成续跑。"}</p><Button className="mt-4" onClick={() => void onSwitchToAdvisor(preview.session_id)}><RotateCcw className="size-4" />切回 advisor1 查看原会话</Button></div>}
+        {preview && <div className="mb-5 rounded-2xl border border-indigo-200 bg-indigo-50 p-5"><div className="flex items-center gap-2"><ShieldCheck className="size-5 text-indigo-700" /><h3 className="font-semibold text-indigo-950">续跑结果预览</h3><Badge variant="success">{Object.keys(preview.evidence).length} 条证据</Badge></div><p className="mt-3 line-clamp-4 whitespace-pre-wrap text-sm leading-6 text-indigo-900">{preview.answer || "审批决定已记录，原任务已完成续跑。"}</p><p className="mt-3 text-xs text-indigo-700">最终结果已自动写回原申请人会话（会话 #{preview.session_id}）。</p></div>}
         <div className="space-y-4">{items.map((item) => {
           const meta = statusMeta[item.status]; const StatusIcon = meta.icon; const tasks = item.arguments_json.tasks ?? [];
           return <article key={item.id} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
