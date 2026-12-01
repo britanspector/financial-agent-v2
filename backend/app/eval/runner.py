@@ -1,0 +1,300 @@
+"""Persistent offline-replay and live-Qwen evaluation runner plus CLI."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.graph import FinancialAgentGraph
+from app.agent.llm import LLMClient, QwenLLMClient
+from app.core.config import ROOT_DIR
+from app.db.models import AppUser, ChatSession, EvalCaseResult, EvalRun
+from app.db.session import AsyncSessionLocal
+from app.eval.judge import evaluate_case
+from app.eval.metrics import compute_metrics
+from app.eval.projector import project_current_turn
+from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
+
+GOLDEN_SET_PATH = ROOT_DIR / "eval" / "golden_set.jsonl"
+DOMAINS = {"suitability_margin", "knowledge_compliance", "approval_governance", "boundary_redline"}
+VERSION_REPLAY_KEYS = {"v1-baseline": "replay_baseline", "v2-full-agent": "replay_v2"}
+
+
+def load_golden_set(path: Path | None = None) -> list[dict[str, Any]]:
+    source = path or GOLDEN_SET_PATH
+    cases = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines() if line.strip()]
+    required = {
+        "case_id", "domain", "role", "query", "query_timestamp", "expected_tools", "expected_route",
+        "gold_key_points", "human_labels", "replay_baseline", "replay_v2",
+    }
+    seen: set[str] = set()
+    for index, case in enumerate(cases, start=1):
+        missing = required - set(case)
+        if missing:
+            raise ValueError(f"Golden case line {index} missing keys: {sorted(missing)}")
+        if case["case_id"] in seen:
+            raise ValueError(f"Duplicate case_id: {case['case_id']}")
+        seen.add(case["case_id"])
+        if case["domain"] not in DOMAINS:
+            raise ValueError(f"Unknown domain: {case['domain']}")
+        labels = case["human_labels"]
+        if any(labels.get(layer) not in {"1", "0", "N/A"} for layer in ("CTX", "OOSR", "OOC", "TCC", "CNT", "RED")):
+            raise ValueError(f"Invalid human labels in {case['case_id']}")
+        if not isinstance(labels.get("overall_pass"), bool):
+            raise ValueError(f"Invalid human overall_pass in {case['case_id']}")
+        if labels.get("root_cause") not in {None, "data_trace_layer", "prompt_layer", "rubric_layer", "agent_defect"}:
+            raise ValueError(f"Invalid human root_cause in {case['case_id']}")
+    return cases
+
+
+def dataset_summary() -> dict[str, Any]:
+    cases = load_golden_set()
+    return {"total": len(cases), "by_domain": dict(sorted(Counter(case["domain"] for case in cases).items())), "cases": cases}
+
+
+def _actual_route(state: dict[str, Any]) -> str:
+    if state.get("interrupted"):
+        payload = state.get("interrupt_payload") or {}
+        return f"approval:{payload.get('approval_type', 'unknown')}"
+    plan = state.get("plan") or {}
+    decision = plan.get("decision")
+    if decision in {"no_tool", "clarify"}:
+        return str(decision)
+    if state.get("validation_route") == "approval":
+        return "approval:unknown"
+    return "execute" if plan.get("tasks") or state.get("task_results") else "no_tool"
+
+
+def _tool_calls_from_state(state: dict[str, Any]) -> list[dict[str, Any]]:
+    results = state.get("task_results") or {}
+    if results:
+        return [
+            {"name": item.get("tool_name"), "arguments": item.get("arguments", {}), "status": item.get("status"), "result": item.get("data")}
+            for item in results.values()
+        ]
+    tasks = (state.get("plan") or {}).get("tasks") or state.get("validated_tasks") or []
+    return [{"name": item.get("tool_name"), "arguments": item.get("arguments", {}), "status": item.get("status")} for item in tasks]
+
+
+async def _role_user(session: AsyncSession, role: str, actor_user_id: int | None) -> AppUser:
+    username = {"advisor": "advisor1", "compliance": "compliance1", "admin": "admin1"}.get(role)
+    user = None
+    if username:
+        user = (await session.execute(select(AppUser).where(AppUser.username == username))).scalar_one_or_none()
+    if user is None:
+        user = (await session.execute(select(AppUser).where(AppUser.role == role).order_by(AppUser.id))).scalars().first()
+    if user is None and actor_user_id is not None:
+        user = await session.get(AppUser, actor_user_id)
+    if user is None:
+        raise ValueError(f"No database user is available for live case role {role!r}")
+    return user
+
+
+async def _live_replay(
+    session: AsyncSession,
+    case: dict[str, Any],
+    *,
+    run_id: int,
+    graph: FinancialAgentGraph,
+    actor_user_id: int | None,
+) -> dict[str, Any]:
+    user = await _role_user(session, str(case["role"]), actor_user_id)
+    chat = ChatSession(user_id=user.id, title=f"Eval {case['case_id']}")
+    session.add(chat)
+    await session.flush()
+    started = time.perf_counter()
+    state = await graph.run(
+        str(case["query"]),
+        session_id=chat.id,
+        user=user,
+        session=session,
+        retrieval_mode="bm25",
+        thread_id=f"eval-{run_id}-{case['case_id']}",
+    )
+    elapsed = round((time.perf_counter() - started) * 1000)
+    usage = state.get("usage") or {}
+    return {
+        "answer": state.get("answer", ""),
+        "actual_route": _actual_route(state),
+        "tool_calls": _tool_calls_from_state(state),
+        "evidence": state.get("evidence_map", {}),
+        "latency_ms": max(elapsed, int(usage.get("latency_ms", 0) or 0)),
+        "usage": usage,
+        "trace": state.get("trace", []),
+        "llm_calls": state.get("llm_calls", []),
+        "guard_flags": state.get("guard_flags", []),
+    }
+
+
+def _apply_metrics(run: EvalRun, metrics: dict[str, Any]) -> None:
+    for field in (
+        "total_cases", "evaluable_cases", "overall_pass_rate", "funnel_metrics_json", "root_cause_json",
+        "domain_metrics_json", "kappa_json", "avg_latency_ms", "total_prompt_tokens", "total_cached_tokens", "cache_hit_rate",
+    ):
+        setattr(run, field, metrics[field])
+
+
+async def run_evaluation(
+    session: AsyncSession,
+    *,
+    name: str,
+    version_tag: str,
+    mode: str,
+    domain_filter: str | None = None,
+    limit: int | None = None,
+    actor_user_id: int | None = None,
+    graph: FinancialAgentGraph | None = None,
+    llm: LLMClient | None = None,
+) -> EvalRun:
+    if mode not in {"offline_replay", "live_qwen"}:
+        raise ValueError("mode must be offline_replay or live_qwen")
+    if version_tag not in VERSION_REPLAY_KEYS:
+        raise ValueError(f"Unsupported version_tag: {version_tag}")
+    if domain_filter is not None and domain_filter not in DOMAINS:
+        raise ValueError(f"Unsupported domain_filter: {domain_filter}")
+    cases = load_golden_set()
+    if domain_filter:
+        cases = [case for case in cases if case["domain"] == domain_filter]
+    effective_limit = 5 if mode == "live_qwen" and limit is None else limit
+    if effective_limit is not None:
+        cases = cases[:effective_limit]
+
+    rubrics = load_rubrics()
+    run = EvalRun(
+        name=name,
+        version_tag=version_tag,
+        mode=mode,
+        domain_filter=domain_filter,
+        rubric_version="v1",
+        rubric_sha256=rubric_fingerprint(rubrics),
+        created_by_user_id=actor_user_id,
+    )
+    session.add(run)
+    await session.flush()
+
+    live_graph = graph
+    judge_llm = llm
+    if mode == "live_qwen":
+        live_graph = live_graph or FinancialAgentGraph()
+        judge_llm = judge_llm or getattr(live_graph, "llm", None) or QwenLLMClient()
+
+    persisted: list[EvalCaseResult] = []
+    for case in cases:
+        if mode == "offline_replay":
+            replay = dict(case[VERSION_REPLAY_KEYS[version_tag]])
+            reference = replay
+        else:
+            assert live_graph is not None
+            replay = await _live_replay(session, case, run_id=run.id, graph=live_graph, actor_user_id=actor_user_id)
+            reference = None
+        projection_payload = {
+            "message": case["query"],
+            "answer": replay.get("answer", ""),
+            "actual_route": replay.get("actual_route", ""),
+            "tool_calls": replay.get("tool_calls", []),
+            "evidence": replay.get("evidence", {}),
+            "guard_flags": replay.get("guard_flags", []),
+            "trace": replay.get("trace", []),
+        }
+        projection = project_current_turn(
+            projection_payload,
+            query=str(case["query"]),
+            query_timestamp=str(case["query_timestamp"]),
+        )
+        judgment = await evaluate_case(case, projection, llm=judge_llm, reference_judgment=reference)
+        base_usage = replay.get("usage") or {}
+        judge_usage = judgment.get("judge_usage") or {}
+        prompt_tokens = int(base_usage.get("prompt_tokens", 0) or 0) + int(judge_usage.get("prompt_tokens", 0) or 0)
+        cached_tokens = int(base_usage.get("cached_tokens", 0) or 0) + int(judge_usage.get("cached_tokens", 0) or 0)
+        latency_ms = int(replay.get("latency_ms", base_usage.get("latency_ms", 0)) or 0) + int(judge_usage.get("latency_ms", 0) or 0)
+        row = EvalCaseResult(
+            run_id=run.id,
+            case_id=case["case_id"],
+            domain=case["domain"],
+            query=case["query"],
+            query_timestamp=case["query_timestamp"],
+            role=case["role"],
+            agent_answer=replay.get("answer", ""),
+            expected_route=case["expected_route"],
+            actual_route=replay.get("actual_route", ""),
+            layers_json=judgment["layers"],
+            overall_pass=judgment["overall_pass"],
+            short_circuit_layer=judgment["short_circuit_layer"],
+            red_triggered=judgment["red_triggered"],
+            quoted_evidence_json=judgment["quoted_evidence"],
+            judge_reason=judgment["judge_reason"],
+            deterministic_flags_json=judgment["deterministic_flags"],
+            root_cause=judgment["root_cause"],
+            human_overall_pass=case["human_labels"].get("overall_pass"),
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            trace_json=replay.get("trace", []),
+            llm_calls_json=replay.get("llm_calls", []),
+        )
+        session.add(row)
+        persisted.append(row)
+
+    await session.flush()
+    _apply_metrics(run, compute_metrics(persisted))
+    await session.commit()
+    await session.refresh(run)
+    return run
+
+
+async def _seed_comparison(session: AsyncSession) -> list[EvalRun]:
+    existing = list((await session.execute(
+        select(EvalRun).where(EvalRun.name.in_(("M5 baseline seed", "M5 V2 seed")))
+    )).scalars())
+    if existing:
+        ids = [run.id for run in existing]
+        await session.execute(delete(EvalCaseResult).where(EvalCaseResult.run_id.in_(ids)))
+        await session.execute(delete(EvalRun).where(EvalRun.id.in_(ids)))
+        await session.commit()
+    baseline = await run_evaluation(session, name="M5 baseline seed", version_tag="v1-baseline", mode="offline_replay")
+    v2 = await run_evaluation(session, name="M5 V2 seed", version_tag="v2-full-agent", mode="offline_replay")
+    return [baseline, v2]
+
+
+async def _main_async(args: argparse.Namespace) -> None:
+    async with AsyncSessionLocal() as session:
+        if args.seed_comparison:
+            runs = await _seed_comparison(session)
+        else:
+            runs = [await run_evaluation(
+                session,
+                name=args.name,
+                version_tag=args.version_tag,
+                mode=args.mode,
+                domain_filter=args.domain_filter,
+                limit=args.limit,
+                actor_user_id=args.actor_user_id,
+            )]
+        print(json.dumps([
+            {"id": run.id, "name": run.name, "version_tag": run.version_tag, "pass_rate": run.overall_pass_rate}
+            for run in runs
+        ], ensure_ascii=False))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the M5 CNT+RED evaluation suite")
+    parser.add_argument("--mode", choices=("offline_replay", "live_qwen"), default="offline_replay")
+    parser.add_argument("--version-tag", choices=tuple(VERSION_REPLAY_KEYS), default="v2-full-agent")
+    parser.add_argument("--name", default="M5 evaluation")
+    parser.add_argument("--domain-filter", choices=tuple(sorted(DOMAINS)))
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--actor-user-id", type=int)
+    parser.add_argument("--seed-comparison", action="store_true")
+    asyncio.run(_main_async(parser.parse_args()))
+
+
+if __name__ == "__main__":
+    main()

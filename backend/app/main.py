@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent.checkpointer import CheckpointerManager
 from app.agent.graph import FinancialAgentGraph
-from app.api import approvals, audit, auth, chat, clients, knowledge, memories, sessions
+from app.api import approvals, audit, auth, chat, clients, evals, knowledge, memories, sessions
 
 
 @asynccontextmanager
@@ -35,6 +35,7 @@ app.include_router(sessions.router)
 app.include_router(audit.router)
 app.include_router(approvals.router)
 app.include_router(memories.router)
+app.include_router(evals.router)
 app.include_router(chat.router)
 
 

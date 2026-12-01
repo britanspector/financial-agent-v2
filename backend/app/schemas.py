@@ -165,3 +165,101 @@ class MessageOut(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+EvalMode = Literal["offline_replay", "live_qwen"]
+EvalLayerValue = Literal["1", "0", "N/A"]
+EvalRootCause = Literal["data_trace_layer", "prompt_layer", "rubric_layer", "agent_defect"]
+
+
+class EvalRubricOut(BaseModel):
+    id: str
+    version: str
+    domain: str
+    title: str
+    sha256: str
+    changelog: list[str]
+    content: str
+
+
+class EvalDatasetOut(BaseModel):
+    total: int
+    by_domain: dict[str, int]
+    cases: list[dict[str, Any]]
+
+
+class EvalRunCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    version_tag: Literal["v1-baseline", "v2-full-agent"]
+    mode: EvalMode = "offline_replay"
+    domain_filter: str | None = None
+    limit: int | None = Field(default=None, ge=1, le=30)
+
+
+class EvalCaseResultOut(BaseModel):
+    id: int
+    run_id: int
+    case_id: str
+    domain: str
+    query: str
+    query_timestamp: str
+    role: str
+    agent_answer: str
+    expected_route: str
+    actual_route: str
+    layers_json: dict[str, EvalLayerValue]
+    overall_pass: bool | None
+    short_circuit_layer: str | None
+    red_triggered: bool
+    quoted_evidence_json: list[str]
+    judge_reason: str
+    deterministic_flags_json: list[dict[str, Any]]
+    root_cause: EvalRootCause | None
+    human_overall_pass: bool | None
+    latency_ms: int
+    prompt_tokens: int
+    cached_tokens: int
+    trace_json: list[dict[str, Any]]
+    llm_calls_json: list[dict[str, Any]]
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class EvalRunOut(BaseModel):
+    id: int
+    name: str
+    version_tag: str
+    mode: EvalMode
+    domain_filter: str | None
+    rubric_version: str
+    rubric_sha256: str
+    total_cases: int
+    evaluable_cases: int
+    overall_pass_rate: float
+    funnel_metrics_json: dict[str, Any]
+    root_cause_json: dict[str, Any]
+    domain_metrics_json: dict[str, Any]
+    kappa_json: dict[str, Any]
+    avg_latency_ms: float
+    total_prompt_tokens: int
+    total_cached_tokens: int
+    cache_hit_rate: float
+    created_by_user_id: int | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class EvalRunDetailOut(EvalRunOut):
+    cases: list[EvalCaseResultOut]
+
+
+class EvalAttributionUpdate(BaseModel):
+    human_overall_pass: bool | None = None
+    root_cause: EvalRootCause | None = None
+
+
+class EvalAttributionUpdateOut(BaseModel):
+    case: EvalCaseResultOut
+    run: EvalRunOut

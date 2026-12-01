@@ -97,6 +97,59 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, index=True)
 
 
+class EvalRun(Base):
+    __tablename__ = "eval_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    version_tag: Mapped[str] = mapped_column(String(100))
+    mode: Mapped[str] = mapped_column(String(30))
+    domain_filter: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    rubric_version: Mapped[str] = mapped_column(String(50))
+    rubric_sha256: Mapped[str] = mapped_column(String(64))
+    total_cases: Mapped[int] = mapped_column(Integer, default=0)
+    evaluable_cases: Mapped[int] = mapped_column(Integer, default=0)
+    overall_pass_rate: Mapped[float] = mapped_column(Float, default=0.0)
+    funnel_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    root_cause_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    domain_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    kappa_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    avg_latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    total_prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_cached_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_hit_rate: Mapped[float] = mapped_column(Float, default=0.0)
+    created_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, index=True)
+
+
+class EvalCaseResult(Base):
+    __tablename__ = "eval_case_results"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(Integer, index=True)
+    case_id: Mapped[str] = mapped_column(String(100), index=True)
+    domain: Mapped[str] = mapped_column(String(100), index=True)
+    query: Mapped[str] = mapped_column(Text)
+    query_timestamp: Mapped[str] = mapped_column(String(50))
+    role: Mapped[str] = mapped_column(String(30))
+    agent_answer: Mapped[str] = mapped_column(Text)
+    expected_route: Mapped[str] = mapped_column(String(100))
+    actual_route: Mapped[str] = mapped_column(String(100))
+    layers_json: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)
+    overall_pass: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    short_circuit_layer: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    red_triggered: Mapped[bool] = mapped_column(Boolean, default=False)
+    quoted_evidence_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    judge_reason: Mapped[str] = mapped_column(Text, default="")
+    deterministic_flags_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    root_cause: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    human_overall_pass: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    trace_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    llm_calls_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
 FIN_TABLES = {
     "users": {"user_id": String(100), "name_alias": String(100), "age_band": String(30), "risk_level": String(30), "region": String(50), "customer_tier": String(50), "created_at": String(50)},
     "accounts": {"account_id": String(100), "user_id": String(100), "account_type": String(50), "status": String(30), "cash_balance": String(50)},
