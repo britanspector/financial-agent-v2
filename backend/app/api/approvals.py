@@ -1,21 +1,26 @@
-"""Human approval and persisted risk-ticket endpoints."""
+"""Human approval, concurrency-safe async resume, compensation retry, SSE status, and risk-ticket endpoints."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sse_starlette.sse import EventSourceResponse
 
 from app.agent.graph import FinancialAgentGraph
 from app.api.chat import _schedule_memory_extraction
 from app.api.deps import current_user
 from app.core.rbac import PolicyDecision, authorize
+from app.core.redis_client import CoordinationStore
 from app.db.models import AppUser, ApprovalRequest, ChatMessage, RiskAlertTicket
-from app.db.session import get_session
+from app.db.session import AsyncSessionLocal, get_session
 from app.schemas import ApprovalDecisionIn, ApprovalDecisionResponse, ApprovalOut, RiskAlertTicketOut
+from app.services.approval_worker import ApprovalResumeWorker, approval_event_channel
 from app.services.audit import AuditService
 
 router = APIRouter(prefix="/api", tags=["approvals"])
@@ -26,6 +31,26 @@ def _graph(request: Request) -> FinancialAgentGraph:
     if graph is None:
         raise RuntimeError("agent graph is not initialized")
     return graph
+
+
+def _coordination(request: Request) -> CoordinationStore:
+    store = getattr(request.app.state, "coordination", None)
+    if store is None:
+        store = CoordinationStore(redis_url="")
+        request.app.state.coordination = store
+    return store
+
+
+def _worker(request: Request) -> ApprovalResumeWorker:
+    worker = getattr(request.app.state, "approval_worker", None)
+    if worker is None:
+        worker = ApprovalResumeWorker()
+        request.app.state.approval_worker = worker
+    return worker
+
+
+def _session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
+    return getattr(request.app.state, "session_factory", AsyncSessionLocal)
 
 
 def _can_view(approval: ApprovalRequest, user: AppUser) -> bool:
@@ -57,6 +82,11 @@ def _approval_dict(
         "approver_username": approver.username if approver else None,
         "decision_note": approval.decision_note,
         "decided_at": approval.decided_at,
+        "version": approval.version,
+        "execution_status": approval.execution_status,
+        "execution_error": approval.execution_error,
+        "retry_count": approval.retry_count,
+        "result_message_id": approval.result_message_id,
         "created_at": approval.created_at,
     }
 
@@ -71,6 +101,67 @@ async def _users_for_approvals(
         return {}
     rows = (await session.execute(select(AppUser).where(AppUser.id.in_(ids)))).scalars()
     return {item.id: item for item in rows}
+
+
+def _build_decision_response(
+    approval_dict: dict[str, Any],
+    *,
+    session_id: int | None,
+    execution_status: str,
+    idempotent_replay: bool = False,
+    message_id: int | None = None,
+    state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    state = state or {}
+    return {
+        "approval": approval_dict,
+        "accepted": True,
+        "idempotent_replay": idempotent_replay,
+        "execution_status": execution_status,
+        "session_id": session_id,
+        "message_id": message_id,
+        "answer": state.get("answer", ""),
+        "evidence": state.get("evidence_map", {}),
+        "trace": state.get("trace", []),
+        "usage": state.get("usage", {}),
+        "guard_flags": state.get("guard_flags", []),
+        "llm_calls": state.get("llm_calls", []),
+        "context_metrics": state.get("context_metrics", {}),
+        "trace_edges": state.get("trace_edges", []),
+    }
+
+
+async def _response_from_persisted_approval(
+    session: AsyncSession,
+    approval: ApprovalRequest,
+    *,
+    idempotent_replay: bool,
+) -> dict[str, Any]:
+    users = await _users_for_approvals(session, [approval])
+    approval_dict = _approval_dict(approval, users)
+    state_like: dict[str, Any] = {}
+    if approval.result_message_id is not None:
+        msg = await session.get(ChatMessage, approval.result_message_id)
+        if msg is not None:
+            meta = msg.metadata_json or {}
+            state_like = {
+                "answer": msg.content,
+                "evidence_map": meta.get("evidence", {}),
+                "trace": meta.get("trace", []),
+                "usage": meta.get("usage", {}),
+                "guard_flags": meta.get("guard_flags", []),
+                "llm_calls": meta.get("llm_calls", []),
+                "context_metrics": meta.get("context_metrics", {}),
+                "trace_edges": meta.get("trace_edges", []),
+            }
+    return _build_decision_response(
+        approval_dict,
+        session_id=approval.session_id,
+        execution_status=approval.execution_status,
+        idempotent_replay=idempotent_replay,
+        message_id=approval.result_message_id,
+        state=state_like,
+    )
 
 
 @router.get("/approvals", response_model=list[ApprovalOut])
@@ -111,6 +202,8 @@ async def decide_approval(
     approval_id: int,
     payload: ApprovalDecisionIn,
     request: Request,
+    wait: bool = Query(default=False, description="Set true to wait synchronously for graph resume completion."),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: AppUser = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ):
@@ -118,117 +211,329 @@ async def decide_approval(
     if policy.decision != PolicyDecision.ALLOW:
         raise HTTPException(403, detail={"policy_decision": policy.decision.value, "reason": policy.reason})
 
+    coordination = _coordination(request)
+    worker = _worker(request)
+    idem_cache_key = f"idem:approval:decide:{approval_id}:{user.id}:{idempotency_key.strip()}" if idempotency_key and idempotency_key.strip() else None
+
+    # Layer 1: Redis Idempotency fast-path for weak-network client retries.
+    if idem_cache_key:
+        cached = await coordination.get_idempotency(idem_cache_key)
+        if cached is not None:
+            fresh = await session.get(ApprovalRequest, approval_id)
+            if fresh is not None:
+                return await _response_from_persisted_approval(session, fresh, idempotent_replay=True)
+            cached["idempotent_replay"] = True
+            return cached
+
+    # Layer 2: Redis SETNX+TTL distributed mutex (Lua compare-and-delete on exit).
+    async with coordination.distributed_lock(f"lock:approval:decide:{approval_id}") as lock_token:
+        if lock_token is None:
+            raise HTTPException(409, detail="Approval is currently being processed by another request")
+
+        # Re-check idempotency after acquiring lock in case a concurrent duplicate just finished.
+        if idem_cache_key:
+            cached = await coordination.get_idempotency(idem_cache_key)
+            if cached is not None:
+                fresh = await session.get(ApprovalRequest, approval_id)
+                if fresh is not None:
+                    return await _response_from_persisted_approval(session, fresh, idempotent_replay=True)
+                cached["idempotent_replay"] = True
+                return cached
+
+        approval = await session.get(ApprovalRequest, approval_id)
+        if approval is None:
+            raise HTTPException(404, detail="Approval not found")
+        if approval.status != "pending":
+            if idempotency_key and approval.idempotency_key == idempotency_key.strip() and approval.approver_id == user.id:
+                return await _response_from_persisted_approval(session, approval, idempotent_replay=True)
+            raise HTTPException(409, detail="Approval already decided")
+        if not approval.thread_id:
+            raise HTTPException(409, detail="Approval has no resumable graph thread")
+
+        # Layer 3: Database CAS optimistic lock (atomic WHERE status='pending' AND version=expected).
+        decided_at = datetime.now(timezone.utc)
+        clean_idem = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
+        cas_result = await session.execute(
+            update(ApprovalRequest)
+            .where(
+                ApprovalRequest.id == approval_id,
+                ApprovalRequest.status == "pending",
+                ApprovalRequest.version == approval.version,
+            )
+            .values(
+                status=payload.decision,
+                approver_id=user.id,
+                decision_note=payload.decision_note,
+                decided_at=decided_at,
+                execution_status="queued",
+                execution_error=None,
+                idempotency_key=clean_idem,
+                edited_arguments_json=payload.edited_arguments,
+                version=ApprovalRequest.version + 1,
+            )
+        )
+        if cas_result.rowcount == 0:
+            await session.rollback()
+            raise HTTPException(409, detail="Approval already decided (optimistic lock conflict)")
+
+        await AuditService.record(
+            session,
+            user.id,
+            "approval_decided",
+            f"approval_request:{approval.id}",
+            payload.decision.upper(),
+            {
+                "approval_id": approval.id,
+                "decision": payload.decision,
+                "decision_note": payload.decision_note,
+                "requester_id": approval.requester_id,
+                "thread_id": approval.thread_id,
+                "idempotency_key": clean_idem,
+                "async_mode": not wait,
+            },
+        )
+        await session.commit()
+        await session.refresh(approval)
+
+        users = await _users_for_approvals(session, [approval])
+        approval_dict = _approval_dict(approval, users)
+        queued_response = _build_decision_response(
+            approval_dict,
+            session_id=approval.session_id,
+            execution_status="queued",
+            idempotent_replay=False,
+        )
+        if idem_cache_key:
+            await coordination.set_idempotency(idem_cache_key, queued_response)
+
+    await coordination.publish_event(
+        approval_event_channel(approval_id),
+        {
+            "event": "queued",
+            "approval_id": approval.id,
+            "status": approval.status,
+            "execution_status": "queued",
+            "execution_error": None,
+            "retry_count": approval.retry_count,
+            "version": approval.version,
+            "session_id": approval.session_id,
+            "result_message_id": None,
+        },
+    )
+
+    def _schedule_memory(uid: int, sid: int, user_msg: str, assistant_ans: str) -> None:
+        _schedule_memory_extraction(
+            request,
+            user_id=uid,
+            session_id=sid,
+            user_message=user_msg,
+            assistant_answer=assistant_ans,
+        )
+
+    # Layer 4: Async background worker decoupling (default <80ms) or optional sync wait=true.
+    if wait:
+        outcome = await worker.execute_now(
+            approval.id,
+            graph=_graph(request),
+            coordination=coordination,
+            session_factory=_session_factory(request),
+            memory_scheduler=_schedule_memory,
+        )
+        if outcome.get("execution_status") == "failed":
+            raise HTTPException(502, detail=f"Approval resume failed: {outcome.get('error')}")
+        session.expire_all()
+        refreshed = await session.get(ApprovalRequest, approval_id)
+        assert refreshed is not None
+        users = await _users_for_approvals(session, [refreshed])
+        return _build_decision_response(
+            _approval_dict(refreshed, users),
+            session_id=refreshed.session_id,
+            execution_status=refreshed.execution_status,
+            message_id=outcome.get("message_id"),
+            state=outcome.get("state"),
+        )
+
+    worker.enqueue(
+        approval.id,
+        graph=_graph(request),
+        coordination=coordination,
+        session_factory=_session_factory(request),
+        memory_scheduler=_schedule_memory,
+    )
+    return queued_response
+
+
+@router.post("/approvals/{approval_id}/retry", response_model=ApprovalDecisionResponse)
+async def retry_approval_execution(
+    approval_id: int,
+    request: Request,
+    wait: bool = Query(default=False, description="Set true to wait synchronously for retry completion."),
+    user: AppUser = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Compensation endpoint: retry background LangGraph resume for a failed approval without altering the decision."""
+    policy = authorize(user.role, "approve:requests", allowed_client_ids=user.allowed_client_ids)
+    if policy.decision != PolicyDecision.ALLOW:
+        raise HTTPException(403, detail={"policy_decision": policy.decision.value, "reason": policy.reason})
+
+    coordination = _coordination(request)
+    worker = _worker(request)
+
+    async with coordination.distributed_lock(f"lock:approval:decide:{approval_id}") as lock_token:
+        if lock_token is None:
+            raise HTTPException(409, detail="Approval is currently being processed by another request")
+
+        approval = await session.get(ApprovalRequest, approval_id)
+        if approval is None:
+            raise HTTPException(404, detail="Approval not found")
+        if approval.status not in {"approved", "rejected"}:
+            raise HTTPException(409, detail="Approval has not been decided yet")
+        if approval.execution_status != "failed":
+            raise HTTPException(409, detail=f"Only failed executions can be retried (current={approval.execution_status})")
+
+        cas = await session.execute(
+            update(ApprovalRequest)
+            .where(
+                ApprovalRequest.id == approval_id,
+                ApprovalRequest.execution_status == "failed",
+                ApprovalRequest.version == approval.version,
+            )
+            .values(
+                execution_status="queued",
+                execution_error=None,
+                retry_count=ApprovalRequest.retry_count + 1,
+                version=ApprovalRequest.version + 1,
+            )
+        )
+        if cas.rowcount == 0:
+            await session.rollback()
+            raise HTTPException(409, detail="Retry conflict: approval state changed concurrently")
+
+        await AuditService.record(
+            session,
+            user.id,
+            "approval_retry_requested",
+            f"approval_request:{approval.id}",
+            "RETRY",
+            {
+                "approval_id": approval.id,
+                "previous_retry_count": approval.retry_count,
+                "thread_id": approval.thread_id,
+            },
+        )
+        await session.commit()
+        await session.refresh(approval)
+
+    await coordination.publish_event(
+        approval_event_channel(approval_id),
+        {
+            "event": "queued",
+            "approval_id": approval.id,
+            "status": approval.status,
+            "execution_status": "queued",
+            "execution_error": None,
+            "retry_count": approval.retry_count,
+            "version": approval.version,
+            "session_id": approval.session_id,
+            "result_message_id": approval.result_message_id,
+        },
+    )
+
+    def _schedule_memory(uid: int, sid: int, user_msg: str, assistant_ans: str) -> None:
+        _schedule_memory_extraction(
+            request,
+            user_id=uid,
+            session_id=sid,
+            user_message=user_msg,
+            assistant_answer=assistant_ans,
+        )
+
+    if wait:
+        outcome = await worker.execute_now(
+            approval.id,
+            graph=_graph(request),
+            coordination=coordination,
+            session_factory=_session_factory(request),
+            memory_scheduler=_schedule_memory,
+        )
+        if outcome.get("execution_status") == "failed":
+            raise HTTPException(502, detail=f"Approval retry failed: {outcome.get('error')}")
+        session.expire_all()
+        refreshed = await session.get(ApprovalRequest, approval_id)
+        assert refreshed is not None
+        users = await _users_for_approvals(session, [refreshed])
+        return _build_decision_response(
+            _approval_dict(refreshed, users),
+            session_id=refreshed.session_id,
+            execution_status=refreshed.execution_status,
+            message_id=outcome.get("message_id"),
+            state=outcome.get("state"),
+        )
+
+    worker.enqueue(
+        approval.id,
+        graph=_graph(request),
+        coordination=coordination,
+        session_factory=_session_factory(request),
+        memory_scheduler=_schedule_memory,
+    )
+    users = await _users_for_approvals(session, [approval])
+    return _build_decision_response(
+        _approval_dict(approval, users),
+        session_id=approval.session_id,
+        execution_status="queued",
+    )
+
+
+@router.get("/approvals/{approval_id}/events")
+async def stream_approval_events(
+    approval_id: int,
+    request: Request,
+    user: AppUser = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """SSE stream delivering real-time approval decision and async resume progress to advisor/compliance UI."""
     approval = await session.get(ApprovalRequest, approval_id)
     if approval is None:
         raise HTTPException(404, detail="Approval not found")
-    if approval.status != "pending":
-        raise HTTPException(409, detail="Approval already decided")
-    if not approval.thread_id:
-        raise HTTPException(409, detail="Approval has no resumable graph thread")
+    if not _can_view(approval, user):
+        raise HTTPException(403, detail="Approval access denied")
 
-    approval.status = payload.decision
-    approval.approver_id = user.id
-    approval.decision_note = payload.decision_note
-    approval.decided_at = datetime.now(timezone.utc)
-    await AuditService.record(
-        session,
-        user.id,
-        "approval_decided",
-        f"approval_request:{approval.id}",
-        payload.decision.upper(),
-        {
-            "approval_id": approval.id,
-            "decision": payload.decision,
-            "decision_note": payload.decision_note,
-            "requester_id": approval.requester_id,
-            "thread_id": approval.thread_id,
-        },
-    )
-    await session.commit()
-    await session.refresh(approval)
-
-    requester = await session.get(AppUser, approval.requester_id)
-    if requester is None:
-        raise HTTPException(409, detail="Approval requester no longer exists")
-    state = await _graph(request).resume(
-        approval.thread_id,
-        {
-            "decision": payload.decision,
-            "approval_id": approval.id,
-            "decision_note": payload.decision_note,
-            "edited_arguments": payload.edited_arguments,
-        },
-        user=requester,
-        session=session,
-    )
-    if state.get("interrupted"):
-        raise HTTPException(409, detail="Graph remained interrupted after approval decision")
-
-    pending_message: ChatMessage | None = None
-    if approval.session_id is not None:
-        messages = list((await session.execute(
-            select(ChatMessage)
-            .where(ChatMessage.session_id == approval.session_id, ChatMessage.role == "assistant")
-            .order_by(ChatMessage.id.desc())
-        )).scalars())
-        pending_message = next(
-            (
-                message for message in messages
-                if message.metadata_json.get("approval_id") == approval.id
-                and message.metadata_json.get("status") == "pending_approval"
-            ),
-            None,
-        )
-    if pending_message is not None:
-        metadata = dict(pending_message.metadata_json)
-        metadata["approval"] = {**metadata.get("approval", {}), "status": payload.decision}
-        pending_message.metadata_json = metadata
-
-    final_message: ChatMessage | None = None
-    if approval.session_id is not None:
-        final_message = ChatMessage(
-            session_id=approval.session_id,
-            role="assistant",
-            content=state.get("answer", ""),
-            metadata_json={
-                "status": "completed",
-                "evidence": state.get("evidence_map", {}),
-                "trace": state.get("trace", []),
-                "usage": state.get("usage", {}),
-                "guard_flags": state.get("guard_flags", []),
-                "llm_calls": state.get("llm_calls", []),
-                "context_metrics": state.get("context_metrics", {}),
-                "trace_edges": state.get("trace_edges", []),
-                "approval_id": approval.id,
-                "approval_decision": payload.decision,
-            },
-        )
-        session.add(final_message)
-    await session.commit()
-    if final_message is not None:
-        await session.refresh(final_message)
-        _schedule_memory_extraction(
-            request,
-            user_id=requester.id,
-            session_id=approval.session_id,
-            user_message=state.get("message", ""),
-            assistant_answer=final_message.content,
-        )
-
-    users = await _users_for_approvals(session, [approval])
-    return {
-        "approval": _approval_dict(approval, users),
+    initial_snapshot = {
+        "event": "snapshot",
+        "approval_id": approval.id,
+        "status": approval.status,
+        "execution_status": approval.execution_status,
+        "execution_error": approval.execution_error,
+        "retry_count": approval.retry_count,
+        "version": approval.version,
         "session_id": approval.session_id,
-        "message_id": final_message.id if final_message else None,
-        "answer": state.get("answer", ""),
-        "evidence": state.get("evidence_map", {}),
-        "trace": state.get("trace", []),
-        "usage": state.get("usage", {}),
-        "guard_flags": state.get("guard_flags", []),
-        "llm_calls": state.get("llm_calls", []),
-        "context_metrics": state.get("context_metrics", {}),
-        "trace_edges": state.get("trace_edges", []),
+        "result_message_id": approval.result_message_id,
     }
+    coordination = _coordination(request)
+    channel = approval_event_channel(approval_id)
+
+    async def event_generator():
+        yield {"event": "status", "data": json.dumps(initial_snapshot, ensure_ascii=False)}
+        if initial_snapshot["execution_status"] in {"completed", "failed"}:
+            return
+        async with coordination.subscribe_events(channel) as stream:
+            iterator = stream.__aiter__()
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    payload = await asyncio.wait_for(iterator.__anext__(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield {"event": "ping", "data": json.dumps({"approval_id": approval_id})}
+                    continue
+                except StopAsyncIteration:
+                    break
+                yield {"event": "status", "data": json.dumps(payload, ensure_ascii=False)}
+                if payload.get("execution_status") in {"completed", "failed"}:
+                    break
+
+    return EventSourceResponse(event_generator())
 
 
 @router.get("/risk-tickets", response_model=list[RiskAlertTicketOut])

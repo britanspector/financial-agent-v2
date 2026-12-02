@@ -9,10 +9,12 @@ from sqlalchemy.pool import StaticPool
 
 from app.agent.graph import FinancialAgentGraph
 from app.agent.llm import LLMUsage, StreamChunk
+from app.core.redis_client import CoordinationStore
 from app.core.security import hash_password
 from app.db.models import AppUser, Base, FIN_MODELS
 from app.db.session import get_session
 from app.main import app
+from app.services.approval_worker import ApprovalResumeWorker
 from app.services.knowledge import Evidence, SearchResponse
 
 
@@ -101,14 +103,24 @@ async def hitl_client():
         async with factory() as session:
             yield session
 
-    previous = app.state.agent_graph
+    previous_graph = app.state.agent_graph
+    previous_factory = app.state.session_factory
+    previous_coord = app.state.coordination
+    previous_worker = app.state.approval_worker
     app.state.agent_graph = graph
+    app.state.session_factory = factory
+    app.state.coordination = CoordinationStore(redis_url="")
+    app.state.approval_worker = ApprovalResumeWorker()
     app.dependency_overrides[get_session] = override_session
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         advisor = await _login(client, "advisor1", "Advisor123!")
         compliance = await _login(client, "compliance1", "Compliance123!")
         yield client, llm, advisor, compliance
-    app.state.agent_graph = previous
+    await app.state.approval_worker.shutdown()
+    app.state.agent_graph = previous_graph
+    app.state.session_factory = previous_factory
+    app.state.coordination = previous_coord
+    app.state.approval_worker = previous_worker
     app.dependency_overrides.clear()
     await engine.dispose()
 
@@ -166,7 +178,7 @@ async def test_privilege_approval_stream_resume_and_idempotency(hitl_client):
     pending = await client.get("/api/approvals?status=pending", headers=compliance)
     assert pending.status_code == 200 and pending.json()[0]["requester_username"] == "advisor1"
     decided = await client.post(
-        f"/api/approvals/{approval_id}/decide",
+        f"/api/approvals/{approval_id}/decide?wait=true",
         json={"decision": "approved", "decision_note": "合规复核通过"},
         headers=compliance,
     )
@@ -233,7 +245,7 @@ async def test_rejection_gracefully_keeps_public_task(hitl_client):
     approval_id = paused.json()["pending_approval"]["approval_id"]
 
     rejected = await client.post(
-        f"/api/approvals/{approval_id}/decide",
+        f"/api/approvals/{approval_id}/decide?wait=true",
         json={"decision": "rejected", "decision_note": "无跨户查询必要性"},
         headers=compliance,
     )
@@ -281,7 +293,7 @@ async def test_risk_action_approval_creates_real_ticket(hitl_client):
     approval_id = body["pending_approval"]["approval_id"]
 
     decided = await client.post(
-        f"/api/approvals/{approval_id}/decide",
+        f"/api/approvals/{approval_id}/decide?wait=true",
         json={"decision": "approved", "decision_note": "风险处置合理"},
         headers=compliance,
     )

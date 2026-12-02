@@ -6,21 +6,43 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.agent.checkpointer import CheckpointerManager
 from app.agent.graph import FinancialAgentGraph
 from app.api import approvals, audit, auth, chat, clients, evals, knowledge, memories, sessions
+from app.core.redis_client import CoordinationStore
+from app.db.session import AsyncSessionLocal
+from app.services.approval_worker import ApprovalResumeWorker
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     manager = CheckpointerManager()
     checkpointer = await manager.startup()
+    coordination = CoordinationStore()
+    await coordination.startup()
+    worker = ApprovalResumeWorker()
+
     application.state.checkpointer_manager = manager
     application.state.agent_graph = FinancialAgentGraph(checkpointer=checkpointer)
+    application.state.coordination = coordination
+    application.state.approval_worker = worker
+    application.state.session_factory = AsyncSessionLocal
+
+    await worker.recover_unfinished(
+        graph=application.state.agent_graph,
+        coordination=coordination,
+        session_factory=AsyncSessionLocal,
+    )
     try:
         yield
     finally:
+        await worker.shutdown()
+        await coordination.shutdown()
         await manager.shutdown()
+
 
 app = FastAPI(title="Financial Agent V2", lifespan=lifespan)
 app.state.agent_graph = FinancialAgentGraph()
+app.state.coordination = CoordinationStore(redis_url="")
+app.state.approval_worker = ApprovalResumeWorker()
+app.state.session_factory = AsyncSessionLocal
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -42,3 +64,12 @@ app.include_router(chat.router)
 @app.get("/api/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/api/health/runtime")
+async def health_runtime():
+    coordination = getattr(app.state, "coordination", None)
+    return {
+        "status": "ok",
+        "coordination_backend": coordination.backend_kind if coordination is not None else "memory",
+    }

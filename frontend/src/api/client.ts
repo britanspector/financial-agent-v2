@@ -1,5 +1,5 @@
 import { useAuthStore } from "@/stores/useAuthStore";
-import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
+import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, ApprovalStatusEvent, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -30,12 +30,76 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   return response.json() as Promise<T>;
 }
 
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function listApprovals(status?: ApprovalStatus): Promise<ApprovalItem[]> {
   return apiFetch<ApprovalItem[]>(`/api/approvals${status ? `?status=${encodeURIComponent(status)}` : ""}`);
 }
 export function getApproval(id: number): Promise<ApprovalItem> { return apiFetch<ApprovalItem>(`/api/approvals/${id}`); }
-export function decideApproval(id: number, payload: ApprovalDecisionRequest): Promise<ApprovalDecisionResponse> {
-  return apiFetch<ApprovalDecisionResponse>(`/api/approvals/${id}/decide`, { method: "POST", body: JSON.stringify(payload) });
+export function decideApproval(
+  id: number,
+  payload: ApprovalDecisionRequest,
+  idempotencyKey = generateIdempotencyKey(),
+): Promise<ApprovalDecisionResponse> {
+  return apiFetch<ApprovalDecisionResponse>(`/api/approvals/${id}/decide`, {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify(payload),
+  });
+}
+export function retryApproval(id: number): Promise<ApprovalDecisionResponse> {
+  return apiFetch<ApprovalDecisionResponse>(`/api/approvals/${id}/retry`, { method: "POST" });
+}
+export async function subscribeApprovalEvents(
+  id: number,
+  onEvent: (event: ApprovalStatusEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const token = useAuthStore.getState().token;
+  const headers: Record<string, string> = { Accept: "text/event-stream" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`/api/approvals/${id}/events`, { headers, signal });
+  if (!response.ok || !response.body) return;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent = "message";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.replace(/\r\n/g, "\n").split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          const raw = line.slice(5).trim();
+          if (!raw) continue;
+          try {
+            const parsed = JSON.parse(raw) as ApprovalStatusEvent;
+            if (currentEvent === "status" && parsed.approval_id) {
+              onEvent(parsed);
+            }
+          } catch {
+            // Ignore malformed keepalive frames.
+          }
+        } else if (line === "") {
+          currentEvent = "message";
+        }
+      }
+    }
+  } catch {
+    // Expected when AbortController cancels on unmount.
+  } finally {
+    reader.releaseLock();
+  }
 }
 export function listRiskTickets(): Promise<RiskAlertTicketItem[]> { return apiFetch<RiskAlertTicketItem[]>("/api/risk-tickets"); }
 export function listMemories(category?: MemoryCategory): Promise<UserMemoryItem[]> {

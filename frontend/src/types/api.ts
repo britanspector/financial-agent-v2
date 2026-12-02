@@ -2,6 +2,7 @@ export type UserRole = "advisor" | "compliance" | "admin";
 export type RetrievalMode = "auto" | "hybrid" | "bm25";
 export type PolicyDecision = "ALLOW" | "REQUIRE_APPROVAL" | "DENY" | "APPROVED" | "REJECTED";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
+export type ApprovalExecutionStatus = "idle" | "queued" | "running" | "completed" | "failed";
 export type ApprovalType = "privilege_escalation" | "risk_action";
 export type MemoryCategory = "preference" | "watched_entity" | "domain_constraint" | "risk_note";
 export type TraceCategory = "context" | "llm" | "control" | "tool" | "hitl";
@@ -290,6 +291,9 @@ export interface PendingApprovalPayload {
   tasks: ApprovalTask[];
   thread_id?: string | null;
   session_id?: number | null;
+  execution_status?: ApprovalExecutionStatus;
+  execution_error?: string | null;
+  retry_count?: number;
 }
 
 export interface ApprovalItem {
@@ -311,6 +315,11 @@ export interface ApprovalItem {
   approver_username: string | null;
   decision_note: string | null;
   decided_at: string | null;
+  version: number;
+  execution_status: ApprovalExecutionStatus;
+  execution_error: string | null;
+  retry_count: number;
+  result_message_id: number | null;
   created_at: string;
 }
 
@@ -322,6 +331,9 @@ export interface ApprovalDecisionRequest {
 
 export interface ApprovalDecisionResponse {
   approval: ApprovalItem;
+  accepted: boolean;
+  idempotent_replay: boolean;
+  execution_status: ApprovalExecutionStatus;
   session_id: number | null;
   message_id: number | null;
   answer: string;
@@ -332,6 +344,20 @@ export interface ApprovalDecisionResponse {
   llm_calls: LLMCallRecord[];
   context_metrics: ContextMetrics;
   trace_edges: TraceEdge[];
+}
+
+export interface ApprovalStatusEvent {
+  event: string;
+  approval_id: number;
+  status: ApprovalStatus;
+  execution_status: ApprovalExecutionStatus;
+  execution_error?: string | null;
+  retry_count?: number;
+  version?: number;
+  session_id?: number | null;
+  result_message_id?: number | null;
+  answer_preview?: string;
+  evidence_count?: number;
 }
 
 export interface RiskAlertTicketItem {

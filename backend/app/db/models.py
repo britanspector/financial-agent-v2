@@ -68,6 +68,13 @@ class ApprovalRequest(Base):
     approver_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    execution_status: Mapped[str] = mapped_column(String(30), default="idle", nullable=False, index=True)
+    execution_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    edited_arguments_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    result_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
 
@@ -81,7 +88,7 @@ class RiskAlertTicket(Base):
     title: Mapped[str] = mapped_column(String(200))
     detail: Mapped[str] = mapped_column(Text)
     created_by_user_id: Mapped[int] = mapped_column(Integer, index=True)
-    approval_request_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    approval_request_id: Mapped[int | None] = mapped_column(Integer, nullable=True, unique=True)
     status: Mapped[str] = mapped_column(String(30), default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 

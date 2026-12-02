@@ -95,6 +95,11 @@ class ApprovalOut(BaseModel):
     approver_username: str | None = None
     decision_note: str | None
     decided_at: datetime | None
+    version: int = 1
+    execution_status: str = "idle"
+    execution_error: str | None = None
+    retry_count: int = 0
+    result_message_id: int | None = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
@@ -102,13 +107,16 @@ class ApprovalOut(BaseModel):
 
 class ApprovalDecisionResponse(BaseModel):
     approval: ApprovalOut
-    session_id: int | None
-    message_id: int | None
-    answer: str
-    evidence: dict[str, Any]
-    trace: list[dict[str, Any]]
-    usage: dict[str, Any]
-    guard_flags: list[dict[str, Any]]
+    accepted: bool = True
+    idempotent_replay: bool = False
+    execution_status: str = "queued"
+    session_id: int | None = None
+    message_id: int | None = None
+    answer: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    trace: list[dict[str, Any]] = Field(default_factory=list)
+    usage: dict[str, Any] = Field(default_factory=dict)
+    guard_flags: list[dict[str, Any]] = Field(default_factory=list)
     llm_calls: list[dict[str, Any]] = Field(default_factory=list)
     context_metrics: dict[str, Any] = Field(default_factory=dict)
     trace_edges: list[dict[str, Any]] = Field(default_factory=list)

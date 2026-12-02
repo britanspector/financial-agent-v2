@@ -76,7 +76,10 @@ export function formatAuditLog(log: AuditLogItem) {
   const reason = stringDetail(log.details.reason) ?? stringDetail(log.details.policy_reason) ?? stringDetail(log.details.approval_type);
   const actionLabels: Record<string, string> = {
     approval_requested: "提交合规审批申请",
-    approval_decided: decision === "APPROVED" ? "批准并续跑业务任务" : "驳回业务审批申请",
+    approval_decided: decision === "APPROVED" ? "批准审批并派发异步续跑" : "驳回业务审批申请",
+    approval_resume_completed: "后台断点续跑完成并写回结果",
+    approval_resume_failed: "后台断点续跑异常（待补偿重试）",
+    approval_retry_requested: "发起审批续跑失败补偿重试",
     agent_tool_validate: tool ? `智能体调用${formatToolName(tool).replace("与历史", "查询").replace("与适当性", "查询")}` : "智能体业务权限核查",
     agent_tool_execute: tool ? `执行${formatToolName(tool)}` : "执行智能体业务任务",
     login: "登录业务工作台",
@@ -88,6 +91,8 @@ export function formatAuditLog(log: AuditLogItem) {
   else if (decision === "APPROVED") { decisionLabel = "已批准"; decisionVariant = "success"; }
   else if (decision === "REJECTED") { decisionLabel = "已驳回"; decisionVariant = "danger"; }
   else if (decision === "DENY") { decisionLabel = "已拒绝"; decisionVariant = "danger"; }
+  else if (decision === "FAILED") { decisionLabel = "续跑失败"; decisionVariant = "danger"; }
+  else if (decision === "RETRY") { decisionLabel = "补偿重试"; decisionVariant = "warning"; }
 
   return {
     actorLabel: log.actor_username ? `${formatRole(log.actor_role).replace(" / 开发者", "")} ${log.actor_username}` : "系统自动任务",

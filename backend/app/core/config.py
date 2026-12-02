@@ -11,6 +11,9 @@ ROOT_DIR = Path(__file__).resolve().parents[3]
 class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./financial_agent.db"
     database_sync_url: str = "sqlite:///./financial_agent.db"
+    redis_url: str | None = None
+    approval_lock_ttl_seconds: int = 30
+    approval_idempotency_ttl_seconds: int = 3600
     jwt_secret_key: str = "change-me-in-production"
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 480

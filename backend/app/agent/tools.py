@@ -8,6 +8,8 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.rag_subgraph import RAGSubgraph
@@ -134,26 +136,49 @@ class ToolCatalog:
         elif name == "create_risk_alert_ticket":
             if actor_user_id is None:
                 raise ValueError("actor_user_id is required to create a risk alert ticket")
-            created_at = datetime.now(timezone.utc)
-            result = RiskAlertTicket(
-                ticket_no=f"RISK-{created_at:%Y%m%d}-{uuid4().hex[:6].upper()}",
-                **values.model_dump(),
-                created_by_user_id=actor_user_id,
-                approval_request_id=approval_request_id,
-                status="open",
-                created_at=created_at,
-            )
-            session.add(result)
-            await session.flush()
+            existing: RiskAlertTicket | None = None
+            if approval_request_id is not None:
+                existing = (await session.execute(
+                    select(RiskAlertTicket).where(RiskAlertTicket.approval_request_id == approval_request_id)
+                )).scalar_one_or_none()
+            if existing is not None:
+                ticket = existing
+                deduplicated = True
+            else:
+                created_at = datetime.now(timezone.utc)
+                ticket = RiskAlertTicket(
+                    ticket_no=f"RISK-{created_at:%Y%m%d}-{uuid4().hex[:6].upper()}",
+                    **values.model_dump(),
+                    created_by_user_id=actor_user_id,
+                    approval_request_id=approval_request_id,
+                    status="open",
+                    created_at=created_at,
+                )
+                deduplicated = False
+                try:
+                    async with session.begin_nested():
+                        session.add(ticket)
+                        await session.flush()
+                    # Commit immediately so durable DB state stays consistent with LangGraph's
+                    # per-node checkpoint even if a downstream LLM node (e.g., writer) fails and retries.
+                    await session.commit()
+                except IntegrityError:
+                    if approval_request_id is None:
+                        raise
+                    ticket = (await session.execute(
+                        select(RiskAlertTicket).where(RiskAlertTicket.approval_request_id == approval_request_id)
+                    )).scalar_one()
+                    deduplicated = True
             result = {
-                "ticket_no": result.ticket_no,
-                "client_id": result.client_id,
-                "alert_type": result.alert_type,
-                "severity": result.severity,
-                "title": result.title,
-                "detail": result.detail,
-                "status": result.status,
-                "created_at": result.created_at.isoformat(),
+                "ticket_no": ticket.ticket_no,
+                "client_id": ticket.client_id,
+                "alert_type": ticket.alert_type,
+                "severity": ticket.severity,
+                "title": ticket.title,
+                "detail": ticket.detail,
+                "status": ticket.status,
+                "created_at": ticket.created_at.isoformat(),
+                "deduplicated": deduplicated,
             }
         else:  # pragma: no cover - guarded by validation
             raise KeyError(name)

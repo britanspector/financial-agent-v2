@@ -25,6 +25,7 @@ dependencies = [
     "langgraph-checkpoint-postgres>=2.0,<4",
     "sse-starlette>=2.2,<4",
     "PyYAML>=6,<7",
+    "redis>=5.2,<6",
 ]
 
 [project.optional-dependencies]
