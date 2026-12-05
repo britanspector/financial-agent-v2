@@ -1,5 +1,5 @@
 import { useAuthStore } from "@/stores/useAuthStore";
-import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, ApprovalStatusEvent, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
+import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, ApprovalStatusEvent, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalProgressEvent, EvalRerunFailedPayload, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -121,6 +121,58 @@ export function listEvalRuns(): Promise<EvalRunOut[]> { return apiFetch<EvalRunO
 export function getEvalRun(runId: number): Promise<EvalRunDetailOut> { return apiFetch<EvalRunDetailOut>(`/api/evals/runs/${runId}`); }
 export function createEvalRun(payload: EvalRunCreatePayload): Promise<EvalRunDetailOut> {
   return apiFetch<EvalRunDetailOut>("/api/evals/runs", { method: "POST", body: JSON.stringify(payload) });
+}
+export function cancelEvalRun(runId: number): Promise<EvalRunOut> {
+  return apiFetch<EvalRunOut>(`/api/evals/runs/${runId}/cancel`, { method: "POST" });
+}
+export function rerunFailedEvalCases(runId: number, payload: EvalRerunFailedPayload = {}): Promise<EvalRunDetailOut> {
+  return apiFetch<EvalRunDetailOut>(`/api/evals/runs/${runId}/rerun-failed`, { method: "POST", body: JSON.stringify(payload) });
+}
+export async function subscribeEvalEvents(
+  runId: number,
+  onEvent: (event: EvalProgressEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const token = useAuthStore.getState().token;
+  const headers: Record<string, string> = { Accept: "text/event-stream" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`/api/evals/runs/${runId}/events`, { headers, signal });
+  if (!response.ok || !response.body) return;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent = "message";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.replace(/\r\n/g, "\n").split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          const raw = line.slice(5).trim();
+          if (!raw) continue;
+          try {
+            const parsed = JSON.parse(raw) as EvalProgressEvent;
+            if (currentEvent === "progress" && parsed.run_id) {
+              onEvent(parsed);
+            }
+          } catch {
+            // Ignore malformed keepalive frames.
+          }
+        } else if (line === "") {
+          currentEvent = "message";
+        }
+      }
+    }
+  } catch {
+    // Expected when aborted on unmount or run switch.
+  } finally {
+    reader.releaseLock();
+  }
 }
 export function updateEvalCaseAttribution(caseResultId: number, payload: EvalAttributionUpdatePayload): Promise<EvalAttributionUpdateResponse> {
   return apiFetch<EvalAttributionUpdateResponse>(`/api/evals/cases/${caseResultId}/attribution`, { method: "PATCH", body: JSON.stringify(payload) });

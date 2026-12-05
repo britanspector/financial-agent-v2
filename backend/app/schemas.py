@@ -176,6 +176,7 @@ class MessageOut(BaseModel):
 
 
 EvalMode = Literal["offline_replay", "live_qwen"]
+EvalRunStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 EvalLayerValue = Literal["1", "0", "N/A"]
 EvalRootCause = Literal["data_trace_layer", "prompt_layer", "rubric_layer", "agent_defect"]
 
@@ -202,6 +203,14 @@ class EvalRunCreate(BaseModel):
     mode: EvalMode = "offline_replay"
     domain_filter: str | None = None
     limit: int | None = Field(default=None, ge=1, le=30)
+    concurrency: int = Field(default=4, ge=1, le=8)
+    async_execution: bool | None = None
+
+
+class EvalRerunFailedCreate(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    concurrency: int = Field(default=4, ge=1, le=8)
+    async_execution: bool | None = None
 
 
 class EvalCaseResultOut(BaseModel):
@@ -242,7 +251,15 @@ class EvalRunOut(BaseModel):
     domain_filter: str | None
     rubric_version: str
     rubric_sha256: str
+    status: EvalRunStatus = "completed"
     total_cases: int
+    completed_cases: int = 0
+    failed_cases: int = 0
+    concurrency: int = 1
+    parent_run_id: int | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
     evaluable_cases: int
     overall_pass_rate: float
     funnel_metrics_json: dict[str, Any]

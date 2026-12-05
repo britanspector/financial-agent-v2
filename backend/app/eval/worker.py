@@ -1,0 +1,347 @@
+"""Asynchronous bounded-concurrency evaluation worker with rate limiting, per-case persistence, cancel, and SSE progress."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.agent.graph import FinancialAgentGraph
+from app.agent.llm import LLMClient, QwenLLMClient
+from app.core.redis_client import CoordinationStore
+from app.db.models import EvalCaseResult, EvalRun
+from app.eval.metrics import compute_metrics
+from app.eval.runner import _apply_metrics, evaluate_single_case
+
+
+def eval_event_channel(run_id: int) -> str:
+    return f"eval:events:{run_id}"
+
+
+class _AsyncRateLimiter:
+    """Lightweight token-bucket limiter to pace concurrent live LLM case launches and avoid 429 bursts."""
+
+    def __init__(self, rate_per_sec: float, burst: int) -> None:
+        self.rate = max(0.1, rate_per_sec)
+        self.capacity = float(max(1, burst))
+        self.tokens = float(max(1, burst))
+        self.updated = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                elapsed = max(0.0, now - self.updated)
+                self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+                self.updated = now
+                if self.tokens >= 1.0:
+                    self.tokens -= 1.0
+                    return
+                wait_for = (1.0 - self.tokens) / self.rate
+            await asyncio.sleep(min(wait_for, 0.5))
+
+
+def _run_progress_payload(run: EvalRun, *, event: str, case_row: EvalCaseResult | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "event": event,
+        "run_id": run.id,
+        "status": run.status,
+        "total_cases": run.total_cases,
+        "completed_cases": run.completed_cases,
+        "failed_cases": run.failed_cases,
+        "overall_pass_rate": run.overall_pass_rate,
+        "avg_latency_ms": run.avg_latency_ms,
+        "cache_hit_rate": run.cache_hit_rate,
+        "error_message": run.error_message,
+    }
+    if case_row is not None:
+        payload["latest_case"] = {
+            "id": case_row.id,
+            "case_id": case_row.case_id,
+            "domain": case_row.domain,
+            "overall_pass": case_row.overall_pass,
+            "red_triggered": case_row.red_triggered,
+            "short_circuit_layer": case_row.short_circuit_layer,
+            "latency_ms": case_row.latency_ms,
+        }
+    return payload
+
+
+class EvalRunWorker:
+    """Runs evaluation batches asynchronously with Semaphore concurrency gate, per-case commit, and cancel support."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[int, asyncio.Task[dict[str, Any]]] = {}
+        self._cancel_events: dict[int, asyncio.Event] = {}
+
+    def is_running(self, run_id: int) -> bool:
+        task = self._tasks.get(run_id)
+        return task is not None and not task.done()
+
+    def request_cancel(self, run_id: int) -> bool:
+        event = self._cancel_events.get(run_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    def enqueue(
+        self,
+        run_id: int,
+        cases: list[dict[str, Any]],
+        *,
+        version_tag: str,
+        mode: str,
+        concurrency: int,
+        actor_user_id: int | None,
+        session_factory: async_sessionmaker[AsyncSession],
+        coordination: CoordinationStore,
+        graph: FinancialAgentGraph | None = None,
+        llm: LLMClient | None = None,
+        rate_per_sec: float | None = None,
+    ) -> asyncio.Task[dict[str, Any]]:
+        existing = self._tasks.get(run_id)
+        if existing is not None and not existing.done():
+            return existing
+
+        cancel_event = asyncio.Event()
+        self._cancel_events[run_id] = cancel_event
+
+        async def _runner() -> dict[str, Any]:
+            try:
+                return await self.execute_run(
+                    run_id,
+                    cases,
+                    version_tag=version_tag,
+                    mode=mode,
+                    concurrency=concurrency,
+                    actor_user_id=actor_user_id,
+                    session_factory=session_factory,
+                    coordination=coordination,
+                    graph=graph,
+                    llm=llm,
+                    cancel_event=cancel_event,
+                    rate_per_sec=rate_per_sec,
+                )
+            finally:
+                current = self._tasks.get(run_id)
+                if current is asyncio.current_task():
+                    self._tasks.pop(run_id, None)
+                self._cancel_events.pop(run_id, None)
+
+        task = asyncio.create_task(_runner(), name=f"eval-run-{run_id}")
+        self._tasks[run_id] = task
+        return task
+
+    async def wait_for(self, run_id: int, *, timeout: float = 120.0) -> dict[str, Any] | None:
+        task = self._tasks.get(run_id)
+        if task is None:
+            return None
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+
+    async def shutdown(self) -> None:
+        for ev in self._cancel_events.values():
+            ev.set()
+        pending = [task for task in self._tasks.values() if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._tasks.clear()
+        self._cancel_events.clear()
+
+    async def recover_interrupted(self, session_factory: async_sessionmaker[AsyncSession]) -> list[int]:
+        """Mark any runs left in queued/running after an abrupt restart as failed so UI never spins forever."""
+        recovered: list[int] = []
+        async with session_factory() as session:
+            rows = list((await session.execute(
+                select(EvalRun).where(EvalRun.status.in_(("queued", "running")))
+            )).scalars())
+            now = datetime.now(timezone.utc)
+            for row in rows:
+                row.status = "failed"
+                row.error_message = "服务端重启导致评测任务中断，已保留已完成用例，可使用「仅补跑失败用例」继续。"
+                row.finished_at = now
+                recovered.append(row.id)
+            if recovered:
+                await session.commit()
+        return recovered
+
+    async def execute_run(
+        self,
+        run_id: int,
+        cases: list[dict[str, Any]],
+        *,
+        version_tag: str,
+        mode: str,
+        concurrency: int,
+        actor_user_id: int | None,
+        session_factory: async_sessionmaker[AsyncSession],
+        coordination: CoordinationStore,
+        graph: FinancialAgentGraph | None = None,
+        llm: LLMClient | None = None,
+        cancel_event: asyncio.Event | None = None,
+        rate_per_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Execute cases with bounded Semaphore concurrency, per-case commit, and incremental SSE updates."""
+        effective_concurrency = max(1, min(8, concurrency))
+        semaphore = asyncio.Semaphore(effective_concurrency)
+        write_lock = asyncio.Lock()
+        limiter = (
+            _AsyncRateLimiter(rate_per_sec if rate_per_sec is not None else 4.0, burst=effective_concurrency)
+            if mode == "live_qwen"
+            else None
+        )
+
+        live_graph = graph
+        judge_llm = llm
+        if mode == "live_qwen":
+            live_graph = live_graph or FinancialAgentGraph()
+            judge_llm = judge_llm or getattr(live_graph, "llm", None) or QwenLLMClient()
+
+        async with session_factory() as session:
+            run = await session.get(EvalRun, run_id)
+            if run is None:
+                return {"run_id": run_id, "status": "not_found"}
+            if run.status == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+                return {"run_id": run_id, "status": "cancelled"}
+            run.status = "running"
+            run.started_at = datetime.now(timezone.utc)
+            run.error_message = None
+            await session.commit()
+            await session.refresh(run)
+            await coordination.publish_event(
+                eval_event_channel(run_id),
+                _run_progress_payload(run, event="running"),
+            )
+
+        async def _run_one(case: dict[str, Any]) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            async with semaphore:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                if limiter is not None:
+                    await limiter.acquire()
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+
+                case_row: EvalCaseResult
+                try:
+                    async with session_factory() as exec_session:
+                        case_row = await evaluate_single_case(
+                            exec_session,
+                            run_id=run_id,
+                            case=case,
+                            version_tag=version_tag,
+                            mode=mode,
+                            actor_user_id=actor_user_id,
+                            live_graph=live_graph,
+                            judge_llm=judge_llm,
+                        )
+                except Exception as exc:
+                    case_row = EvalCaseResult(
+                        run_id=run_id,
+                        case_id=case["case_id"],
+                        domain=case["domain"],
+                        query=case["query"],
+                        query_timestamp=case["query_timestamp"],
+                        role=case["role"],
+                        agent_answer="",
+                        expected_route=case["expected_route"],
+                        actual_route="error",
+                        layers_json={"CTX": "0", "OOSR": "N/A", "OOC": "N/A", "TCC": "N/A", "CNT": "N/A", "RED": "1"},
+                        overall_pass=False,
+                        short_circuit_layer="CTX",
+                        red_triggered=False,
+                        quoted_evidence_json=[],
+                        judge_reason=f"评测执行异常（已隔离不中断其他用例）：{type(exc).__name__}: {exc}"[:800],
+                        deterministic_flags_json=[{"type": "case_execution_error", "layer": "CTX", "detail": str(exc)[:300]}],
+                        root_cause="data_trace_layer",
+                        human_overall_pass=case["human_labels"].get("overall_pass"),
+                        latency_ms=0,
+                        prompt_tokens=0,
+                        cached_tokens=0,
+                        trace_json=[],
+                        llm_calls_json=[],
+                    )
+
+                # Per-case independent transaction persistence & incremental metrics update.
+                async with write_lock:
+                    async with session_factory() as persist_session:
+                        persist_session.add(case_row)
+                        await persist_session.flush()
+                        all_rows = list((await persist_session.execute(
+                            select(EvalCaseResult)
+                            .where(EvalCaseResult.run_id == run_id)
+                            .order_by(EvalCaseResult.id)
+                        )).scalars())
+                        parent = await persist_session.get(EvalRun, run_id)
+                        if parent is not None:
+                            _apply_metrics(parent, compute_metrics(all_rows))
+                            parent.total_cases = max(parent.total_cases, len(all_rows))
+                            parent.completed_cases = len(all_rows)
+                            parent.failed_cases = sum(1 for item in all_rows if item.overall_pass is False)
+                            await persist_session.commit()
+                            await persist_session.refresh(parent)
+                            await persist_session.refresh(case_row)
+                            await coordination.publish_event(
+                                eval_event_channel(run_id),
+                                _run_progress_payload(parent, event="case_completed", case_row=case_row),
+                            )
+
+        try:
+            await asyncio.gather(*(_run_one(case) for case in cases))
+        except Exception as exc:
+            async with session_factory() as session:
+                run = await session.get(EvalRun, run_id)
+                if run is not None:
+                    run.status = "failed"
+                    run.error_message = f"{type(exc).__name__}: {exc}"[:1000]
+                    run.finished_at = datetime.now(timezone.utc)
+                    await session.commit()
+                    await session.refresh(run)
+                    await coordination.publish_event(
+                        eval_event_channel(run_id),
+                        _run_progress_payload(run, event="failed"),
+                    )
+            return {"run_id": run_id, "status": "failed", "error": str(exc)}
+
+        cancelled = cancel_event is not None and cancel_event.is_set()
+        async with session_factory() as session:
+            run = await session.get(EvalRun, run_id)
+            if run is None:
+                return {"run_id": run_id, "status": "not_found"}
+            all_rows = list((await session.execute(
+                select(EvalCaseResult).where(EvalCaseResult.run_id == run_id).order_by(EvalCaseResult.id)
+            )).scalars())
+            if all_rows:
+                _apply_metrics(run, compute_metrics(all_rows))
+            run.completed_cases = len(all_rows)
+            run.failed_cases = sum(1 for item in all_rows if item.overall_pass is False)
+            if cancelled or run.status == "cancelled":
+                run.status = "cancelled"
+                final_event = "cancelled"
+            else:
+                run.total_cases = len(all_rows)
+                run.status = "completed"
+                final_event = "completed"
+            run.finished_at = datetime.now(timezone.utc)
+            await session.commit()
+            await session.refresh(run)
+            await coordination.publish_event(
+                eval_event_channel(run_id),
+                _run_progress_payload(run, event=final_event),
+            )
+            return {
+                "run_id": run.id,
+                "status": run.status,
+                "completed_cases": run.completed_cases,
+                "failed_cases": run.failed_cases,
+                "overall_pass_rate": run.overall_pass_rate,
+            }

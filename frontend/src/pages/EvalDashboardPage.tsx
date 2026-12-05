@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, AlertTriangle, BarChart3, Check, ChevronDown, ClipboardCheck, Clock3, Copy, Database, Gauge, LoaderCircle, Play, RefreshCw, Search, ShieldAlert, SlidersHorizontal, X } from "lucide-react";
+import { Activity, AlertTriangle, BarChart3, Check, ChevronDown, ClipboardCheck, Clock3, Copy, Database, Gauge, LoaderCircle, Play, RefreshCw, RotateCcw, Search, ShieldAlert, SlidersHorizontal, Square, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { createEvalRun, getEvalDataset, getEvalRun, listEvalRubrics, listEvalRuns, updateEvalCaseAttribution } from "@/api/client";
+import { cancelEvalRun, createEvalRun, getEvalDataset, getEvalRun, listEvalRubrics, listEvalRuns, rerunFailedEvalCases, subscribeEvalEvents, updateEvalCaseAttribution } from "@/api/client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { domainMetricEntries, evalDomainLabel, evalRootCauseLabel, evalRootCauseLabels, formatEvalDelta, normalizeFunnelBar } from "@/lib/evalHelpers";
 import { cn } from "@/lib/utils";
-import type { EvalCaseResultOut, EvalLayer, EvalLayerValue, EvalMode, EvalRootCause, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, JsonValue, RubricOut } from "@/types/api";
+import type { EvalCaseResultOut, EvalLayer, EvalLayerValue, EvalMode, EvalProgressEvent, EvalRootCause, EvalRunDetailOut, EvalRunOut, EvalRunStatus, GoldenDatasetOut, JsonValue, RubricOut } from "@/types/api";
 
 type DashboardTab = "overview" | "cases" | "rubrics";
 type CaseFilter = "all" | "failed" | "red";
@@ -144,29 +144,123 @@ function RubricBrowser({ rubrics }: { rubrics: RubricOut[] }) {
   return <div className="grid gap-5 xl:grid-cols-2">{rubrics.map((rubric) => <Card key={rubric.id} className="overflow-hidden"><div className="border-b border-slate-100 bg-slate-50/80 p-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><div className="flex flex-wrap items-center gap-2"><Badge className="border-indigo-200 bg-indigo-50 text-indigo-700">{rubric.version}</Badge><Badge>{evalDomainLabel(rubric.domain)}</Badge></div><h3 className="mt-3 text-lg font-semibold text-slate-900">{rubric.title}</h3><p className="mt-1 font-mono text-xs text-slate-400">{rubric.id}</p></div><button type="button" title={rubric.sha256} onClick={() => void copyHash(rubric)} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-600 hover:border-indigo-300 hover:text-indigo-700">{rubric.sha256.slice(0, 12)}…{copied === rubric.id ? <Check className="size-3.5 text-emerald-600" /> : <Copy className="size-3.5" />}</button></div>{rubric.changelog.length > 0 && <div className="mt-4 rounded-lg border border-slate-200 bg-white p-3"><p className="text-xs font-semibold uppercase tracking-wider text-slate-400">Changelog</p><ul className="mt-2 space-y-1 text-sm text-slate-600">{rubric.changelog.map((item, index) => <li key={`${index}-${item}`} className="flex gap-2"><span className="text-indigo-500">•</span><span>{item}</span></li>)}</ul></div>}</div><div className="financial-markdown max-h-[620px] overflow-y-auto p-5"><ReactMarkdown remarkPlugins={[remarkGfm]}>{rubric.content}</ReactMarkdown></div></Card>)}{!rubrics.length && <Card className="col-span-full border-dashed py-16 text-center text-sm text-slate-400">暂无 Rubric 规范</Card>}</div>;
 }
 
-function NewRunPanel({ open, submitting, onClose, onSubmit }: { open: boolean; submitting: boolean; onClose: () => void; onSubmit: (input: { name: string; preset: RunPreset; mode: EvalMode; domain: string; limit: number }) => Promise<void> }) {
-  const [name, setName] = useState("M5-B 全量回归"); const [preset, setPreset] = useState<RunPreset>("v2-full-agent"); const [mode, setMode] = useState<EvalMode>("offline_replay"); const [domain, setDomain] = useState("all"); const [limit, setLimit] = useState(30);
+const runStatusMeta: Record<EvalRunStatus, { label: string; variant: "default" | "info" | "warning" | "success" | "danger" }> = {
+  queued: { label: "排队中", variant: "info" },
+  running: { label: "异步评测中", variant: "warning" },
+  completed: { label: "已完成", variant: "success" },
+  failed: { label: "异常中断", variant: "danger" },
+  cancelled: { label: "已中止", variant: "default" },
+};
+
+function NewRunPanel({ open, submitting, onClose, onSubmit }: { open: boolean; submitting: boolean; onClose: () => void; onSubmit: (input: { name: string; preset: RunPreset; mode: EvalMode; domain: string; limit: number; concurrency: number }) => Promise<void> }) {
+  const [name, setName] = useState("M5-S2 异步并发评测"); const [preset, setPreset] = useState<RunPreset>("v2-full-agent"); const [mode, setMode] = useState<EvalMode>("offline_replay"); const [domain, setDomain] = useState("all"); const [limit, setLimit] = useState(30); const [concurrency, setConcurrency] = useState(4);
   if (!open) return null;
-  function changePreset(value: RunPreset) { setPreset(value); if (value === "v2-live-qwen") { setMode("live_qwen"); setLimit(4); } else { setMode("offline_replay"); setLimit(30); } }
-  function changeMode(value: EvalMode) { setMode(value); setLimit(value === "live_qwen" ? 4 : 30); if (value === "live_qwen" && preset !== "v2-live-qwen") setPreset("v2-live-qwen"); if (value === "offline_replay" && preset === "v2-live-qwen") setPreset("v2-full-agent"); }
-  return <Card className="border-indigo-200 shadow-md"><div className="flex items-start justify-between gap-4 border-b border-slate-100 p-5"><div><h3 className="font-semibold text-slate-900">发起新评测</h3><p className="mt-1 text-sm text-slate-500">离线回归适合版本对比；在线模式会真实调用 Qwen Agent 与 Judge。</p></div><Button variant="ghost" size="icon" onClick={onClose} disabled={submitting}><X className="size-4" /></Button></div><form className="grid gap-4 p-5 md:grid-cols-2 xl:grid-cols-5" onSubmit={(event) => { event.preventDefault(); void onSubmit({ name, preset, mode, domain, limit }); }}><label className="text-sm font-medium text-slate-700">Run Name<Input required maxLength={200} value={name} onChange={(event) => setName(event.target.value)} className="mt-2" /></label><label className="text-sm font-medium text-slate-700">Version Tag<div className="relative mt-2"><select value={preset} onChange={(event) => changePreset(event.target.value as RunPreset)} className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm outline-none"><option value="v2-full-agent">v2-full-agent</option><option value="v1-baseline">v1-baseline</option><option value="v2-live-qwen">v2-live-qwen</option></select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-700">Mode<div className="relative mt-2"><select value={mode} onChange={(event) => changeMode(event.target.value as EvalMode)} className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm outline-none"><option value="offline_replay">offline_replay · 30 条离线全量回归</option><option value="live_qwen">live_qwen · 真实 Agent + Judge</option></select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-700">Domain Filter<div className="relative mt-2"><select value={domain} onChange={(event) => setDomain(event.target.value)} className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm outline-none"><option value="all">全部</option>{domains.map((item) => <option key={item} value={item}>{item}</option>)}</select><SelectChevron /></div></label><div><label className="text-sm font-medium text-slate-700">Limit<Input type="number" min={1} max={30} value={limit} onChange={(event) => setLimit(Math.min(30, Math.max(1, Number(event.target.value))))} className="mt-2" /></label><Button type="submit" disabled={submitting || !name.trim()} className="mt-3 w-full bg-indigo-700 hover:bg-indigo-800">{submitting ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />}{submitting ? (mode === "live_qwen" ? "Qwen 实测运行中…" : "正在回放…") : "提交评测"}</Button></div></form></Card>;
+  function changePreset(value: RunPreset) { setPreset(value); if (value === "v2-live-qwen") { setMode("live_qwen"); setLimit(8); } else { setMode("offline_replay"); setLimit(30); } }
+  function changeMode(value: EvalMode) { setMode(value); setLimit(value === "live_qwen" ? 8 : 30); if (value === "live_qwen" && preset !== "v2-live-qwen") setPreset("v2-live-qwen"); if (value === "offline_replay" && preset === "v2-live-qwen") setPreset("v2-full-agent"); }
+  return <Card className="border-indigo-200 shadow-md"><div className="flex items-start justify-between gap-4 border-b border-slate-100 p-5"><div><h3 className="font-semibold text-slate-900">发起新评测</h3><p className="mt-1 text-sm text-slate-500">在线模式默认走后台异步队列 + 并发门禁控流 + SSE 实时进度条，不再阻塞超时。</p></div><Button variant="ghost" size="icon" onClick={onClose} disabled={submitting}><X className="size-4" /></Button></div><form className="grid gap-4 p-5 md:grid-cols-2 xl:grid-cols-6" onSubmit={(event) => { event.preventDefault(); void onSubmit({ name, preset, mode, domain, limit, concurrency }); }}><label className="text-sm font-medium text-slate-700">Run Name<Input required maxLength={200} value={name} onChange={(event) => setName(event.target.value)} className="mt-2" /></label><label className="text-sm font-medium text-slate-700">Version Tag<div className="relative mt-2"><select value={preset} onChange={(event) => changePreset(event.target.value as RunPreset)} className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm outline-none"><option value="v2-full-agent">v2-full-agent</option><option value="v1-baseline">v1-baseline</option><option value="v2-live-qwen">v2-live-qwen</option></select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-700">Mode<div className="relative mt-2"><select value={mode} onChange={(event) => changeMode(event.target.value as EvalMode)} className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm outline-none"><option value="offline_replay">offline_replay · 离线回归</option><option value="live_qwen">live_qwen · 异步在线实测</option></select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-700">Domain Filter<div className="relative mt-2"><select value={domain} onChange={(event) => setDomain(event.target.value)} className="h-10 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm outline-none"><option value="all">全部</option>{domains.map((item) => <option key={item} value={item}>{item}</option>)}</select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-700">Limit / 并发门禁<div className="mt-2 grid grid-cols-2 gap-2"><Input type="number" min={1} max={30} value={limit} onChange={(event) => setLimit(Math.min(30, Math.max(1, Number(event.target.value))))} title="用例数上限" /><Input type="number" min={1} max={8} value={concurrency} onChange={(event) => setConcurrency(Math.min(8, Math.max(1, Number(event.target.value))))} title="最大并发度 (1~8)" /></div></label><div className="flex items-end"><Button type="submit" disabled={submitting || !name.trim()} className="h-10 w-full bg-indigo-700 hover:bg-indigo-800">{submitting ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />}{submitting ? "正在入队…" : "提交评测"}</Button></div></form></Card>;
 }
 
 export function EvalDashboardPage() {
-  const [tab, setTab] = useState<DashboardTab>("overview"); const [runs, setRuns] = useState<EvalRunOut[]>([]); const [rubrics, setRubrics] = useState<RubricOut[]>([]); const [dataset, setDataset] = useState<GoldenDatasetOut | null>(null); const [activeRunId, setActiveRunId] = useState<number | null>(null); const [baselineId, setBaselineId] = useState<number | null>(null); const [detail, setDetail] = useState<EvalRunDetailOut | null>(null); const [loading, setLoading] = useState(true); const [detailLoading, setDetailLoading] = useState(false); const [error, setError] = useState<string | null>(null); const [newRunOpen, setNewRunOpen] = useState(false); const [submitting, setSubmitting] = useState(false);
+  const [tab, setTab] = useState<DashboardTab>("overview"); const [runs, setRuns] = useState<EvalRunOut[]>([]); const [rubrics, setRubrics] = useState<RubricOut[]>([]); const [dataset, setDataset] = useState<GoldenDatasetOut | null>(null); const [activeRunId, setActiveRunId] = useState<number | null>(null); const [baselineId, setBaselineId] = useState<number | null>(null); const [detail, setDetail] = useState<EvalRunDetailOut | null>(null); const [loading, setLoading] = useState(true); const [detailLoading, setDetailLoading] = useState(false); const [error, setError] = useState<string | null>(null); const [newRunOpen, setNewRunOpen] = useState(false); const [submitting, setSubmitting] = useState(false); const [actionBusy, setActionBusy] = useState(false); const [liveEvent, setLiveEvent] = useState<EvalProgressEvent | null>(null);
   const load = useCallback(async () => { setLoading(true); setError(null); try { const [nextRuns, nextRubrics, nextDataset] = await Promise.all([listEvalRuns(), listEvalRubrics(), getEvalDataset()]); setRuns(nextRuns); setRubrics(nextRubrics); setDataset(nextDataset); setActiveRunId((current) => current && nextRuns.some((run) => run.id === current) ? current : nextRuns[0]?.id ?? null); } catch (reason) { setError(reason instanceof Error ? reason.message : "评测看板加载失败"); } finally { setLoading(false); } }, []);
   useEffect(() => { void load(); }, [load]);
-  useEffect(() => { if (activeRunId == null) { setDetail(null); return; } let cancelled = false; setDetail(null); setDetailLoading(true); void getEvalRun(activeRunId).then((next) => { if (!cancelled) setDetail(next); }).catch((reason) => { if (!cancelled) setError(reason instanceof Error ? reason.message : "评测运行详情加载失败"); }).finally(() => { if (!cancelled) setDetailLoading(false); }); return () => { cancelled = true; }; }, [activeRunId]);
+  useEffect(() => { setLiveEvent(null); if (activeRunId == null) { setDetail(null); return; } let cancelled = false; setDetail(null); setDetailLoading(true); void getEvalRun(activeRunId).then((next) => { if (!cancelled) setDetail(next); }).catch((reason) => { if (!cancelled) setError(reason instanceof Error ? reason.message : "评测运行详情加载失败"); }).finally(() => { if (!cancelled) setDetailLoading(false); }); return () => { cancelled = true; }; }, [activeRunId]);
   const activeRun = runs.find((run) => run.id === activeRunId) ?? detail;
+  const activeStatus = activeRun?.status ?? "completed";
+  useEffect(() => {
+    if (activeRunId == null || (activeStatus !== "queued" && activeStatus !== "running")) return;
+    const controller = new AbortController();
+    void subscribeEvalEvents(
+      activeRunId,
+      (evt) => {
+        setLiveEvent(evt);
+        setRuns((prev) =>
+          prev.map((run) =>
+            run.id === evt.run_id
+              ? {
+                  ...run,
+                  status: evt.status,
+                  total_cases: evt.total_cases,
+                  completed_cases: evt.completed_cases,
+                  failed_cases: evt.failed_cases,
+                  overall_pass_rate: evt.overall_pass_rate,
+                  avg_latency_ms: evt.avg_latency_ms,
+                  cache_hit_rate: evt.cache_hit_rate,
+                  error_message: evt.error_message ?? null,
+                }
+              : run,
+          ),
+        );
+        if (evt.event === "case_completed" || evt.status === "completed" || evt.status === "failed" || evt.status === "cancelled") {
+          void getEvalRun(evt.run_id).then((fresh) => {
+            setDetail(fresh);
+            setRuns((prev) => prev.map((run) => (run.id === fresh.id ? fresh : run)));
+          }).catch(() => undefined);
+        }
+      },
+      controller.signal,
+    );
+    return () => controller.abort();
+  }, [activeRunId, activeStatus]);
   const autoBaselineId = activeRun?.version_tag.startsWith("v2") ? runs.find((run) => run.version_tag === "v1-baseline" && run.id !== activeRun.id)?.id ?? null : null;
   useEffect(() => { setBaselineId(autoBaselineId); }, [activeRun?.id, activeRun?.version_tag, autoBaselineId]);
   const baseline = runs.find((run) => run.id === baselineId) ?? null;
   function applyRunUpdate(next: EvalRunDetailOut) { setDetail(next); setRuns((current) => current.map((run) => run.id === next.id ? next : run)); }
-  async function submitRun(input: { name: string; preset: RunPreset; mode: EvalMode; domain: string; limit: number }) { setSubmitting(true); setError(null); try { const created = await createEvalRun({ name: input.name.trim(), version_tag: input.preset === "v1-baseline" ? "v1-baseline" : "v2-full-agent", mode: input.mode, domain_filter: input.domain === "all" ? null : input.domain, limit: input.limit }); setRuns((current) => [created, ...current.filter((run) => run.id !== created.id)]); setDetail(created); setActiveRunId(created.id); setNewRunOpen(false); setTab("overview"); } catch (reason) { setError(reason instanceof Error ? reason.message : "发起评测失败"); } finally { setSubmitting(false); } }
-  return <section className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 xl:p-8"><div className="mx-auto max-w-[1680px] space-y-5"><div className="flex flex-wrap items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-xl font-semibold text-slate-950">CNT+RED Eval Dashboard</h2><Badge className="border-indigo-200 bg-indigo-50 text-indigo-700">M5-B</Badge>{dataset && <Badge>{dataset.total} 条黄金用例</Badge>}</div><p className="mt-1 text-sm text-slate-500">工业级六层评测、BadCase 归因与 Judge-Human 在线校准。</p></div><div className="flex gap-2"><Button variant="outline" onClick={() => { void load(); if (activeRunId) void getEvalRun(activeRunId).then(setDetail).catch(() => undefined); }} disabled={loading}><RefreshCw className={cn("size-4", loading && "animate-spin")} />刷新</Button><Button onClick={() => setNewRunOpen((value) => !value)} className="bg-indigo-700 hover:bg-indigo-800"><Play className="size-4" />发起新评测</Button></div></div>
+  async function submitRun(input: { name: string; preset: RunPreset; mode: EvalMode; domain: string; limit: number; concurrency: number }) {
+    setSubmitting(true); setError(null);
+    try {
+      const created = await createEvalRun({ name: input.name.trim(), version_tag: input.preset === "v1-baseline" ? "v1-baseline" : "v2-full-agent", mode: input.mode, domain_filter: input.domain === "all" ? null : input.domain, limit: input.limit, concurrency: input.concurrency });
+      setRuns((current) => [created, ...current.filter((run) => run.id !== created.id)]); setDetail(created); setActiveRunId(created.id); setNewRunOpen(false); setTab("overview");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "发起评测失败"); }
+    finally { setSubmitting(false); }
+  }
+  async function handleCancelRun() {
+    if (!activeRun) return;
+    setActionBusy(true); setError(null);
+    try {
+      const updated = await cancelEvalRun(activeRun.id);
+      setRuns((current) => current.map((run) => (run.id === updated.id ? updated : run)));
+      setDetail((current) => (current && current.id === updated.id ? { ...current, ...updated } : current));
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "中止评测失败"); }
+    finally { setActionBusy(false); }
+  }
+  async function handleRerunFailed() {
+    if (!activeRun) return;
+    setActionBusy(true); setError(null);
+    try {
+      const child = await rerunFailedEvalCases(activeRun.id, { concurrency: Math.max(2, activeRun.concurrency || 4) });
+      setRuns((current) => [child, ...current.filter((run) => run.id !== child.id)]);
+      setDetail(child);
+      setActiveRunId(child.id);
+      setTab("overview");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "发起失败补跑失败"); }
+    finally { setActionBusy(false); }
+  }
+  const failedForRerun = activeRun ? Math.max(activeRun.failed_cases, detail && detail.id === activeRun.id ? detail.cases.filter((c) => c.overall_pass !== true).length : 0) : 0;
+  const canRerunFailed = Boolean(activeRun && (activeRun.status === "completed" || activeRun.status === "failed" || activeRun.status === "cancelled") && failedForRerun > 0);
+  const progressPct = activeRun && activeRun.total_cases > 0 ? Math.min(100, Math.round((activeRun.completed_cases / activeRun.total_cases) * 100)) : 0;
+  return <section className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 xl:p-8"><div className="mx-auto max-w-[1680px] space-y-5"><div className="flex flex-wrap items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-xl font-semibold text-slate-950">CNT+RED Eval Dashboard</h2><Badge className="border-indigo-200 bg-indigo-50 text-indigo-700">S2 Async</Badge>{dataset && <Badge>{dataset.total} 条黄金用例</Badge>}</div><p className="mt-1 text-sm text-slate-500">工业级六层评测、有界并发异步调度、SSE 实时进度与失败用例精准补跑。</p></div><div className="flex flex-wrap gap-2">{canRerunFailed && <Button variant="outline" disabled={actionBusy} onClick={() => void handleRerunFailed()} className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"><RotateCcw className="size-4" />仅补跑失败用例 ({failedForRerun})</Button>}<Button variant="outline" onClick={() => { void load(); if (activeRunId) void getEvalRun(activeRunId).then(setDetail).catch(() => undefined); }} disabled={loading}><RefreshCw className={cn("size-4", loading && "animate-spin")} />刷新</Button><Button onClick={() => setNewRunOpen((value) => !value)} className="bg-indigo-700 hover:bg-indigo-800"><Play className="size-4" />发起新评测</Button></div></div>
     <NewRunPanel open={newRunOpen} submitting={submitting} onClose={() => setNewRunOpen(false)} onSubmit={submitRun} />
     {error && <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700"><AlertTriangle className="mt-0.5 size-4 shrink-0" /><span>{error}</span></div>}
-    <Card className="p-4"><div className="grid gap-4 xl:grid-cols-[minmax(320px,1.4fr)_minmax(280px,1fr)_auto]"><label className="text-sm font-medium text-slate-600">Active EvalRun<div className="relative mt-2"><select value={activeRunId ?? ""} onChange={(event) => setActiveRunId(Number(event.target.value))} disabled={!runs.length} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">选择评测运行</option>{runs.map((run) => <option key={run.id} value={run.id}>{run.name} · {run.version_tag} · {run.mode} · {percent(run.overall_pass_rate)} · {dateTime(run.created_at)}</option>)}</select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-600">对比基准版本（可选）<div className="relative mt-2"><select value={baselineId ?? ""} onChange={(event) => setBaselineId(event.target.value ? Number(event.target.value) : null)} disabled={!activeRun} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">不对比</option>{runs.filter((run) => run.id !== activeRunId).map((run) => <option key={run.id} value={run.id}>{run.name} · {run.version_tag} · {percent(run.overall_pass_rate)}</option>)}</select><SelectChevron /></div></label><div className="flex items-end gap-3 pb-1 text-xs text-slate-500">{activeRun && <><span className={cn("size-2 rounded-full", activeRun.mode === "live_qwen" ? "bg-amber-500" : "bg-emerald-500")} /><span>{activeRun.mode === "live_qwen" ? "真实 Qwen 实测" : "离线确定性回放"}<br />Rubric {activeRun.rubric_version} · {activeRun.rubric_sha256.slice(0, 10)}…</span></>}</div></div></Card>
+    {activeRun && (activeRun.status === "queued" || activeRun.status === "running") && (
+      <Card className="border-indigo-200 bg-indigo-50/60 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <LoaderCircle className="size-5 animate-spin text-indigo-700" />
+            <h3 className="font-semibold text-indigo-950">{activeRun.name}</h3>
+            <Badge variant={runStatusMeta[activeRun.status].variant}>{runStatusMeta[activeRun.status].label}</Badge>
+            <Badge>并发门禁 ×{activeRun.concurrency}</Badge>
+            <span className="text-sm font-medium text-indigo-800 tabular-nums">进度 {activeRun.completed_cases} / {activeRun.total_cases}（{progressPct}%）</span>
+          </div>
+          <Button size="sm" variant="danger" disabled={actionBusy} onClick={() => void handleCancelRun()}><Square className="size-3.5" />中止评测</Button>
+        </div>
+        <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-indigo-100"><div className="h-full rounded-full bg-indigo-600 transition-all duration-300" style={{ width: `${progressPct}%` }} /></div>
+        {liveEvent?.latest_case && (
+          <p className="mt-2.5 text-xs text-indigo-700">最新完成：<b className="font-mono">{liveEvent.latest_case.case_id}</b>（{evalDomainLabel(liveEvent.latest_case.domain)}）· {liveEvent.latest_case.overall_pass ? "通过" : "BadCase"} · {latency(liveEvent.latest_case.latency_ms)}</p>
+        )}
+      </Card>
+    )}
+    <Card className="p-4"><div className="grid gap-4 xl:grid-cols-[minmax(320px,1.4fr)_minmax(280px,1fr)_auto]"><label className="text-sm font-medium text-slate-600">Active EvalRun<div className="relative mt-2"><select value={activeRunId ?? ""} onChange={(event) => setActiveRunId(Number(event.target.value))} disabled={!runs.length} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">选择评测运行</option>{runs.map((run) => <option key={run.id} value={run.id}>[{runStatusMeta[run.status]?.label ?? run.status}] {run.name} · {run.version_tag} · {percent(run.overall_pass_rate)} · {dateTime(run.created_at)}</option>)}</select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-600">对比基准版本（可选）<div className="relative mt-2"><select value={baselineId ?? ""} onChange={(event) => setBaselineId(event.target.value ? Number(event.target.value) : null)} disabled={!activeRun} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">不对比</option>{runs.filter((run) => run.id !== activeRunId).map((run) => <option key={run.id} value={run.id}>{run.name} · {run.version_tag} · {percent(run.overall_pass_rate)}</option>)}</select><SelectChevron /></div></label><div className="flex items-end gap-3 pb-1 text-xs text-slate-500">{activeRun && <><Badge variant={runStatusMeta[activeRun.status]?.variant ?? "default"}>{runStatusMeta[activeRun.status]?.label ?? activeRun.status}</Badge><span>{activeRun.mode === "live_qwen" ? `在线实测 · 并发 ×${activeRun.concurrency}` : "离线回放"}{activeRun.parent_run_id ? ` · 继承 Run #${activeRun.parent_run_id}` : ""}<br />Rubric {activeRun.rubric_version} · {activeRun.rubric_sha256.slice(0, 10)}…</span></>}</div></div></Card>
     <nav className="flex gap-1 overflow-x-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">{dashboardTabs.map((item) => <button key={item.id} type="button" onClick={() => setTab(item.id)} className={cn("shrink-0 rounded-lg px-4 py-2.5 text-sm font-medium transition", tab === item.id ? "bg-slate-900 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100")}>{item.label}</button>)}</nav>
     {loading ? <LoadingState /> : !activeRun && tab !== "rubrics" ? <EmptyRunState onCreate={() => setNewRunOpen(true)} /> : <>{detailLoading && tab === "cases" ? <LoadingState /> : tab === "overview" && activeRun ? <EvalOverview run={activeRun} baseline={baseline} /> : tab === "cases" && detail ? <EvalCases detail={detail} onRunUpdate={applyRunUpdate} /> : tab === "rubrics" ? <RubricBrowser rubrics={rubrics} /> : null}</>}
     <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 py-4 text-xs text-slate-400"><span>FinAgent V2 · CNT+RED Evaluation Control Plane</span><span>{dataset ? Object.entries(dataset.by_domain).map(([domain, count]) => `${evalDomainLabel(domain)} ${count}`).join(" · ") : ""}</span></footer>

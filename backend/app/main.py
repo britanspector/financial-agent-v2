@@ -8,6 +8,7 @@ from app.agent.graph import FinancialAgentGraph
 from app.api import approvals, audit, auth, chat, clients, evals, knowledge, memories, sessions
 from app.core.redis_client import CoordinationStore
 from app.db.session import AsyncSessionLocal
+from app.eval.worker import EvalRunWorker
 from app.services.approval_worker import ApprovalResumeWorker
 
 
@@ -18,11 +19,13 @@ async def lifespan(application: FastAPI):
     coordination = CoordinationStore()
     await coordination.startup()
     worker = ApprovalResumeWorker()
+    eval_worker = EvalRunWorker()
 
     application.state.checkpointer_manager = manager
     application.state.agent_graph = FinancialAgentGraph(checkpointer=checkpointer)
     application.state.coordination = coordination
     application.state.approval_worker = worker
+    application.state.eval_worker = eval_worker
     application.state.session_factory = AsyncSessionLocal
 
     await worker.recover_unfinished(
@@ -30,9 +33,11 @@ async def lifespan(application: FastAPI):
         coordination=coordination,
         session_factory=AsyncSessionLocal,
     )
+    await eval_worker.recover_interrupted(AsyncSessionLocal)
     try:
         yield
     finally:
+        await eval_worker.shutdown()
         await worker.shutdown()
         await coordination.shutdown()
         await manager.shutdown()
@@ -42,6 +47,7 @@ app = FastAPI(title="Financial Agent V2", lifespan=lifespan)
 app.state.agent_graph = FinancialAgentGraph()
 app.state.coordination = CoordinationStore(redis_url="")
 app.state.approval_worker = ApprovalResumeWorker()
+app.state.eval_worker = EvalRunWorker()
 app.state.session_factory = AsyncSessionLocal
 app.add_middleware(
     CORSMiddleware,

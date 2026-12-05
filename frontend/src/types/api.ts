@@ -21,6 +21,7 @@ export type ToolName =
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 export type EvalMode = "offline_replay" | "live_qwen";
+export type EvalRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type EvalVersionTag = "v1-baseline" | "v2-full-agent";
 export type EvalLayer = "CTX" | "OOSR" | "OOC" | "TCC" | "CNT" | "RED";
 export type EvalLayerValue = "1" | "0" | "N/A";
@@ -90,7 +91,15 @@ export interface EvalRunOut {
   domain_filter: string | null;
   rubric_version: string;
   rubric_sha256: string;
+  status: EvalRunStatus;
   total_cases: number;
+  completed_cases: number;
+  failed_cases: number;
+  concurrency: number;
+  parent_run_id: number | null;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
   evaluable_cases: number;
   overall_pass_rate: number;
   funnel_metrics_json: EvalFunnelMetrics;
@@ -143,6 +152,36 @@ export interface EvalRunCreatePayload {
   mode?: EvalMode;
   domain_filter?: string | null;
   limit?: number | null;
+  concurrency?: number;
+  async_execution?: boolean;
+}
+
+export interface EvalRerunFailedPayload {
+  name?: string | null;
+  concurrency?: number;
+  async_execution?: boolean;
+}
+
+export interface EvalProgressEvent {
+  event: string;
+  run_id: number;
+  status: EvalRunStatus;
+  total_cases: number;
+  completed_cases: number;
+  failed_cases: number;
+  overall_pass_rate: number;
+  avg_latency_ms: number;
+  cache_hit_rate: number;
+  error_message?: string | null;
+  latest_case?: {
+    id: number;
+    case_id: string;
+    domain: string;
+    overall_pass: boolean | null;
+    red_triggered: boolean;
+    short_circuit_layer: string | null;
+    latency_ms: number;
+  };
 }
 
 export interface EvalAttributionUpdatePayload {

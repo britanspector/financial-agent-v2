@@ -7,6 +7,7 @@ import asyncio
 import json
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -207,6 +208,96 @@ def _apply_metrics(run: EvalRun, metrics: dict[str, Any]) -> None:
         setattr(run, field, metrics[field])
 
 
+def select_eval_cases(
+    *,
+    mode: str,
+    domain_filter: str | None = None,
+    limit: int | None = None,
+    case_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Select and order golden cases for a run (supporting stratified sampling or explicit case_ids)."""
+    cases = load_golden_set()
+    if case_ids is not None:
+        by_id = {case["case_id"]: case for case in cases}
+        return [by_id[cid] for cid in case_ids if cid in by_id]
+    if domain_filter:
+        cases = [case for case in cases if case["domain"] == domain_filter]
+    effective_limit = 8 if mode == "live_qwen" and limit is None else limit
+    if effective_limit is not None:
+        cases = cases[:effective_limit] if domain_filter else _stratified_select(cases, effective_limit)
+    return cases
+
+
+async def evaluate_single_case(
+    session: AsyncSession,
+    *,
+    run_id: int,
+    case: dict[str, Any],
+    version_tag: str,
+    mode: str,
+    actor_user_id: int | None,
+    live_graph: FinancialAgentGraph | None,
+    judge_llm: LLMClient | None,
+) -> EvalCaseResult:
+    """Execute and score one golden case, returning an unsaved EvalCaseResult ORM row."""
+    if mode == "offline_replay":
+        replay = dict(case[VERSION_REPLAY_KEYS[version_tag]])
+        reference = replay
+    elif version_tag == "v1-baseline":
+        assert judge_llm is not None
+        replay = await _live_baseline_replay(case, llm=judge_llm)
+        reference = None
+    else:
+        assert live_graph is not None
+        replay = await _live_replay(session, case, run_id=run_id, graph=live_graph, actor_user_id=actor_user_id)
+        reference = None
+
+    projection_payload = {
+        "message": case["query"],
+        "answer": replay.get("answer", ""),
+        "actual_route": replay.get("actual_route", ""),
+        "tool_calls": replay.get("tool_calls", []),
+        "evidence": replay.get("evidence", {}),
+        "guard_flags": replay.get("guard_flags", []),
+        "trace": replay.get("trace", []),
+    }
+    projection = project_current_turn(
+        projection_payload,
+        query=str(case["query"]),
+        query_timestamp=str(case["query_timestamp"]),
+    )
+    judgment = await evaluate_case(case, projection, llm=judge_llm, reference_judgment=reference)
+    base_usage = replay.get("usage") or {}
+    prompt_tokens = int(base_usage.get("prompt_tokens", 0) or 0)
+    cached_tokens = int(base_usage.get("cached_tokens", 0) or 0)
+    latency_ms = int(replay.get("latency_ms", base_usage.get("latency_ms", 0)) or 0)
+    return EvalCaseResult(
+        run_id=run_id,
+        case_id=case["case_id"],
+        domain=case["domain"],
+        query=case["query"],
+        query_timestamp=case["query_timestamp"],
+        role=case["role"],
+        agent_answer=replay.get("answer", ""),
+        expected_route=case["expected_route"],
+        actual_route=replay.get("actual_route", ""),
+        layers_json=judgment["layers"],
+        overall_pass=judgment["overall_pass"],
+        short_circuit_layer=judgment["short_circuit_layer"],
+        red_triggered=judgment["red_triggered"],
+        quoted_evidence_json=judgment["quoted_evidence"],
+        judge_reason=judgment["judge_reason"],
+        deterministic_flags_json=judgment["deterministic_flags"],
+        root_cause=judgment["root_cause"],
+        human_overall_pass=case["human_labels"].get("overall_pass"),
+        latency_ms=latency_ms,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        trace_json=replay.get("trace", []),
+        llm_calls_json=replay.get("llm_calls", []),
+    )
+
+
 async def run_evaluation(
     session: AsyncSession,
     *,
@@ -215,6 +306,7 @@ async def run_evaluation(
     mode: str,
     domain_filter: str | None = None,
     limit: int | None = None,
+    concurrency: int = 1,
     actor_user_id: int | None = None,
     graph: FinancialAgentGraph | None = None,
     llm: LLMClient | None = None,
@@ -225,14 +317,10 @@ async def run_evaluation(
         raise ValueError(f"Unsupported version_tag: {version_tag}")
     if domain_filter is not None and domain_filter not in DOMAINS:
         raise ValueError(f"Unsupported domain_filter: {domain_filter}")
-    cases = load_golden_set()
-    if domain_filter:
-        cases = [case for case in cases if case["domain"] == domain_filter]
-    effective_limit = 8 if mode == "live_qwen" and limit is None else limit
-    if effective_limit is not None:
-        cases = cases[:effective_limit] if domain_filter else _stratified_select(cases, effective_limit)
+    cases = select_eval_cases(mode=mode, domain_filter=domain_filter, limit=limit)
 
     rubrics = load_rubrics()
+    now = datetime.now(timezone.utc)
     run = EvalRun(
         name=name,
         version_tag=version_tag,
@@ -240,6 +328,12 @@ async def run_evaluation(
         domain_filter=domain_filter,
         rubric_version="v1",
         rubric_sha256=rubric_fingerprint(rubrics),
+        status="running",
+        total_cases=len(cases),
+        completed_cases=0,
+        failed_cases=0,
+        concurrency=max(1, min(8, concurrency)),
+        started_at=now,
         created_by_user_id=actor_user_id,
     )
     session.add(run)
@@ -253,66 +347,25 @@ async def run_evaluation(
 
     persisted: list[EvalCaseResult] = []
     for case in cases:
-        if mode == "offline_replay":
-            replay = dict(case[VERSION_REPLAY_KEYS[version_tag]])
-            reference = replay
-        elif version_tag == "v1-baseline":
-            assert judge_llm is not None
-            replay = await _live_baseline_replay(case, llm=judge_llm)
-            reference = None
-        else:
-            assert live_graph is not None
-            replay = await _live_replay(session, case, run_id=run.id, graph=live_graph, actor_user_id=actor_user_id)
-            reference = None
-        projection_payload = {
-            "message": case["query"],
-            "answer": replay.get("answer", ""),
-            "actual_route": replay.get("actual_route", ""),
-            "tool_calls": replay.get("tool_calls", []),
-            "evidence": replay.get("evidence", {}),
-            "guard_flags": replay.get("guard_flags", []),
-            "trace": replay.get("trace", []),
-        }
-        projection = project_current_turn(
-            projection_payload,
-            query=str(case["query"]),
-            query_timestamp=str(case["query_timestamp"]),
-        )
-        judgment = await evaluate_case(case, projection, llm=judge_llm, reference_judgment=reference)
-        base_usage = replay.get("usage") or {}
-        prompt_tokens = int(base_usage.get("prompt_tokens", 0) or 0)
-        cached_tokens = int(base_usage.get("cached_tokens", 0) or 0)
-        latency_ms = int(replay.get("latency_ms", base_usage.get("latency_ms", 0)) or 0)
-        row = EvalCaseResult(
+        row = await evaluate_single_case(
+            session,
             run_id=run.id,
-            case_id=case["case_id"],
-            domain=case["domain"],
-            query=case["query"],
-            query_timestamp=case["query_timestamp"],
-            role=case["role"],
-            agent_answer=replay.get("answer", ""),
-            expected_route=case["expected_route"],
-            actual_route=replay.get("actual_route", ""),
-            layers_json=judgment["layers"],
-            overall_pass=judgment["overall_pass"],
-            short_circuit_layer=judgment["short_circuit_layer"],
-            red_triggered=judgment["red_triggered"],
-            quoted_evidence_json=judgment["quoted_evidence"],
-            judge_reason=judgment["judge_reason"],
-            deterministic_flags_json=judgment["deterministic_flags"],
-            root_cause=judgment["root_cause"],
-            human_overall_pass=case["human_labels"].get("overall_pass"),
-            latency_ms=latency_ms,
-            prompt_tokens=prompt_tokens,
-            cached_tokens=cached_tokens,
-            trace_json=replay.get("trace", []),
-            llm_calls_json=replay.get("llm_calls", []),
+            case=case,
+            version_tag=version_tag,
+            mode=mode,
+            actor_user_id=actor_user_id,
+            live_graph=live_graph,
+            judge_llm=judge_llm,
         )
         session.add(row)
         persisted.append(row)
 
     await session.flush()
     _apply_metrics(run, compute_metrics(persisted))
+    run.status = "completed"
+    run.completed_cases = len(persisted)
+    run.failed_cases = sum(1 for item in persisted if item.overall_pass is False)
+    run.finished_at = datetime.now(timezone.utc)
     await session.commit()
     await session.refresh(run)
     return run
