@@ -10,6 +10,7 @@ from app.core.redis_client import CoordinationStore
 from app.db.session import AsyncSessionLocal
 from app.eval.worker import EvalRunWorker
 from app.services.approval_worker import ApprovalResumeWorker
+from app.services.chat_stream_manager import ChatStreamManager
 
 
 @asynccontextmanager
@@ -20,12 +21,14 @@ async def lifespan(application: FastAPI):
     await coordination.startup()
     worker = ApprovalResumeWorker()
     eval_worker = EvalRunWorker()
+    chat_stream_manager = ChatStreamManager()
 
     application.state.checkpointer_manager = manager
     application.state.agent_graph = FinancialAgentGraph(checkpointer=checkpointer)
     application.state.coordination = coordination
     application.state.approval_worker = worker
     application.state.eval_worker = eval_worker
+    application.state.chat_stream_manager = chat_stream_manager
     application.state.session_factory = AsyncSessionLocal
 
     await worker.recover_unfinished(
@@ -37,6 +40,7 @@ async def lifespan(application: FastAPI):
     try:
         yield
     finally:
+        await chat_stream_manager.shutdown()
         await eval_worker.shutdown()
         await worker.shutdown()
         await coordination.shutdown()
@@ -48,6 +52,7 @@ app.state.agent_graph = FinancialAgentGraph()
 app.state.coordination = CoordinationStore(redis_url="")
 app.state.approval_worker = ApprovalResumeWorker()
 app.state.eval_worker = EvalRunWorker()
+app.state.chat_stream_manager = ChatStreamManager()
 app.state.session_factory = AsyncSessionLocal
 app.add_middleware(
     CORSMiddleware,

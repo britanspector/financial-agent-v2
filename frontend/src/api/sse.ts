@@ -1,4 +1,4 @@
-import { ApiError } from "@/api/client";
+import { ApiError, apiFetch } from "@/api/client";
 import { useAuthStore } from "@/stores/useAuthStore";
 import type { ChatRequest, ChatStreamEvent } from "@/types/api";
 
@@ -70,14 +70,10 @@ export function decodeEvent(event: ParsedSseEvent): ChatStreamEvent | null {
   }
 }
 
-export async function streamChat(payload: ChatRequest, onEvent: (event: ChatStreamEvent) => void | Promise<void>, signal?: AbortSignal): Promise<void> {
-  const token = useAuthStore.getState().token;
-  const response = await fetch("/api/chat/stream", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify(payload),
-    signal,
-  });
+async function consumeStreamResponse(
+  response: Response,
+  onEvent: (event: ChatStreamEvent, eventId?: number) => void | Promise<void>,
+): Promise<void> {
   if (response.status === 401) useAuthStore.getState().logout();
   if (!response.ok) {
     let detail: unknown;
@@ -87,6 +83,48 @@ export async function streamChat(payload: ChatRequest, onEvent: (event: ChatStre
   if (!response.body) throw new Error("浏览器未提供可读的流式响应");
   for await (const parsed of parseSseLines(decodedChunks(response.body))) {
     const event = decodeEvent(parsed);
-    if (event) await onEvent(event);
+    const numericId = parsed.id && /^\d+$/.test(parsed.id) ? Number(parsed.id) : undefined;
+    if (event) await onEvent(event, numericId);
   }
+}
+
+export async function streamChat(
+  payload: ChatRequest,
+  onEvent: (event: ChatStreamEvent, eventId?: number) => void | Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const token = useAuthStore.getState().token;
+  const response = await fetch("/api/chat/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  await consumeStreamResponse(response, onEvent);
+}
+
+export async function resumeChatStream(
+  runId: string,
+  afterId: number,
+  onEvent: (event: ChatStreamEvent, eventId?: number) => void | Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const token = useAuthStore.getState().token;
+  const headers: Record<string, string> = { Accept: "text/event-stream" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (afterId > 0) headers["Last-Event-ID"] = String(afterId);
+  const response = await fetch(`/api/chat/runs/${encodeURIComponent(runId)}/stream?after_id=${afterId}`, {
+    method: "GET",
+    headers,
+    signal,
+  });
+  await consumeStreamResponse(response, onEvent);
+}
+
+export function stopChatStream(runId: string): Promise<{ found: boolean; stopped: boolean; status: string }> {
+  return apiFetch(`/api/chat/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" });
+}
+
+export function getActiveChatRun(sessionId: number): Promise<{ active: boolean; run: { run_id: string; session_id: number; status: string } | null }> {
+  return apiFetch(`/api/chat/sessions/${sessionId}/active-run`);
 }

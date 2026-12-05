@@ -25,6 +25,12 @@ describe("parseSseLines", () => {
     expect(await collect(["event: error\ndata: {\"message\":\"boom\"}\n\n"])).toEqual([{ event: "error", data: '{"message":"boom"}' }]);
   });
 
+  it("extracts SSE id field for Last-Event-ID resumable streams", async () => {
+    expect(await collect(["id: 42\nevent: token\ndata: {\"delta\":\"增量\"}\n\n"])).toEqual([
+      { id: "42", event: "token", data: '{"delta":"增量"}' },
+    ]);
+  });
+
   it("decodes approval_required with message id and strict approval payload", () => {
     const event = decodeEvent({ event: "approval_required", data: JSON.stringify({
       approval_id: 12, approval_type: "privilege_escalation", summary: "跨户查询申请", client_id: "syn-user-0050",

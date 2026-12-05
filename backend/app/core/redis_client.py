@@ -37,6 +37,8 @@ class _InMemoryStore:
         self._locks: dict[str, tuple[str, float]] = {}
         self._idempotency: dict[str, tuple[dict[str, Any], float]] = {}
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self._streams: dict[str, tuple[list[dict[str, Any]], float]] = {}
+        self._stream_meta: dict[str, tuple[dict[str, Any], float]] = {}
 
     def _purge_expired(self) -> None:
         now = time.monotonic()
@@ -44,6 +46,10 @@ class _InMemoryStore:
             self._locks.pop(key, None)
         for key in [k for k, (_, exp) in self._idempotency.items() if exp <= now]:
             self._idempotency.pop(key, None)
+        for key in [k for k, (_, exp) in self._streams.items() if exp <= now]:
+            self._streams.pop(key, None)
+        for key in [k for k, (_, exp) in self._stream_meta.items() if exp <= now]:
+            self._stream_meta.pop(key, None)
 
     async def acquire_lock(self, key: str, ttl_seconds: int) -> str | None:
         async with self._lock:
@@ -97,6 +103,33 @@ class _InMemoryStore:
                 subs.discard(queue)
                 if not subs:
                     self._subscribers.pop(channel, None)
+
+    async def append_stream_event(self, stream_key: str, payload: dict[str, Any], ttl_seconds: int) -> int:
+        async with self._lock:
+            self._purge_expired()
+            entries, _ = self._streams.get(stream_key, ([], 0.0))
+            event_id = len(entries) + 1
+            entries.append({"id": event_id, **payload})
+            self._streams[stream_key] = (entries, time.monotonic() + max(1, ttl_seconds))
+            return event_id
+
+    async def read_stream_events(self, stream_key: str, after_id: int = 0) -> list[dict[str, Any]]:
+        async with self._lock:
+            self._purge_expired()
+            entries, _ = self._streams.get(stream_key, ([], 0.0))
+            start = max(0, after_id)
+            return [dict(item) for item in entries[start:]]
+
+    async def set_stream_meta(self, meta_key: str, payload: dict[str, Any], ttl_seconds: int) -> None:
+        async with self._lock:
+            self._purge_expired()
+            self._stream_meta[meta_key] = (dict(payload), time.monotonic() + max(1, ttl_seconds))
+
+    async def get_stream_meta(self, meta_key: str) -> dict[str, Any] | None:
+        async with self._lock:
+            self._purge_expired()
+            item = self._stream_meta.get(meta_key)
+            return dict(item[0]) if item else None
 
 
 class CoordinationStore:
@@ -235,3 +268,62 @@ class CoordinationStore:
                     pass
         async with self._memory.subscribe_events(channel) as iterator:
             yield iterator
+
+    async def append_stream_event(
+        self,
+        stream_key: str,
+        payload: dict[str, Any],
+        *,
+        ttl_seconds: int = 300,
+    ) -> int:
+        if self._redis is not None:
+            try:
+                raw = json.dumps(payload, ensure_ascii=False, default=str)
+                event_id = int(await self._redis.rpush(stream_key, raw))
+                await self._redis.expire(stream_key, max(1, ttl_seconds))
+                return event_id
+            except RedisError:
+                pass
+        return await self._memory.append_stream_event(stream_key, payload, ttl_seconds)
+
+    async def read_stream_events(self, stream_key: str, *, after_id: int = 0) -> list[dict[str, Any]]:
+        if self._redis is not None:
+            try:
+                start = max(0, after_id)
+                rows = await self._redis.lrange(stream_key, start, -1)
+                parsed: list[dict[str, Any]] = []
+                for idx, raw in enumerate(rows, start=start + 1):
+                    try:
+                        item = json.loads(raw)
+                        if isinstance(item, dict):
+                            parsed.append({"id": idx, **item})
+                    except json.JSONDecodeError:
+                        continue
+                return parsed
+            except RedisError:
+                pass
+        return await self._memory.read_stream_events(stream_key, after_id)
+
+    async def set_stream_meta(
+        self,
+        meta_key: str,
+        payload: dict[str, Any],
+        *,
+        ttl_seconds: int = 300,
+    ) -> None:
+        if self._redis is not None:
+            try:
+                await self._redis.set(meta_key, json.dumps(payload, ensure_ascii=False, default=str), ex=max(1, ttl_seconds))
+                return
+            except RedisError:
+                pass
+        await self._memory.set_stream_meta(meta_key, payload, ttl_seconds)
+
+    async def get_stream_meta(self, meta_key: str) -> dict[str, Any] | None:
+        if self._redis is not None:
+            try:
+                raw = await self._redis.get(meta_key)
+                return json.loads(raw) if raw else None
+            except (RedisError, json.JSONDecodeError):
+                pass
+        return await self._memory.get_stream_meta(meta_key)

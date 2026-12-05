@@ -421,7 +421,8 @@ export interface MessageMetadata {
   llm_calls?: LLMCallRecord[];
   context_metrics?: ContextMetrics;
   trace_edges?: TraceEdge[];
-  status?: "completed" | "pending_approval";
+  status?: "completed" | "pending_approval" | "stopped_by_user";
+  stopped_by_user?: boolean;
   approval_id?: number;
   approval?: PendingApprovalPayload & { status: ApprovalStatus };
   approval_decision?: "approved" | "rejected";
@@ -457,7 +458,7 @@ export interface AuditLogItem {
 }
 export type AuditLog = AuditLogItem;
 
-export interface SessionInfoEvent { type: "session_info"; session_id: number }
+export interface SessionInfoEvent { type: "session_info"; session_id: number; run_id?: string }
 export interface NodeStartEvent { type: "node_start"; node: string }
 export interface NodeEndEvent extends Omit<TraceNode, "node"> { type: "node_end"; node: string; duration_ms: number }
 export interface TokenEvent { type: "token"; delta: string }
@@ -465,8 +466,9 @@ export interface EvidenceEvent { type: "evidence"; evidence: EvidenceMap }
 export interface ApprovalRequiredEvent extends PendingApprovalPayload { type: "approval_required"; message_id: number }
 export interface DoneEvent {
   type: "done";
+  run_id?: string;
   session_id: number;
-  message_id: number;
+  message_id: number | null;
   answer?: string;
   evidence?: EvidenceMap;
   trace?: TraceStep[];
@@ -475,7 +477,7 @@ export interface DoneEvent {
   llm_calls?: LLMCallRecord[];
   context_metrics?: ContextMetrics;
   trace_edges?: TraceEdge[];
-  status: "completed" | "pending_approval";
+  status: "completed" | "pending_approval" | "stopped_by_user";
 }
-export interface ErrorEvent { type: "error"; message: string }
+export interface ErrorEvent { type: "error"; run_id?: string; message: string }
 export type ChatStreamEvent = SessionInfoEvent | NodeStartEvent | NodeEndEvent | TokenEvent | EvidenceEvent | ApprovalRequiredEvent | DoneEvent | ErrorEvent;

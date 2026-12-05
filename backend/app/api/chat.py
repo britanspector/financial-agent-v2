@@ -7,18 +7,20 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.graph import FinancialAgentGraph
 from app.agent.memory_store import extract_and_store_memories
 from app.api.deps import current_user
 from app.core.config import settings
+from app.core.redis_client import CoordinationStore
 from app.db.models import AppUser, ChatMessage, ChatSession
 from app.db.session import AsyncSessionLocal, get_session
 from app.schemas import ChatRequest, ChatResponse
+from app.services.chat_stream_manager import ChatStreamManager
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -62,6 +64,32 @@ def _graph(request: Request) -> FinancialAgentGraph:
     if graph is None:
         raise RuntimeError("agent graph is not initialized")
     return graph
+
+
+def _coordination(request: Request) -> CoordinationStore:
+    store = getattr(request.app.state, "coordination", None)
+    if store is None:
+        store = CoordinationStore(redis_url="")
+        request.app.state.coordination = store
+    return store
+
+
+def _stream_manager(request: Request) -> ChatStreamManager:
+    manager = getattr(request.app.state, "chat_stream_manager", None)
+    if manager is None:
+        manager = ChatStreamManager()
+        request.app.state.chat_stream_manager = manager
+    return manager
+
+
+def _session_factory_for_request(session: AsyncSession) -> async_sessionmaker[AsyncSession]:
+    bind = session.bind
+    if isinstance(bind, AsyncEngine):
+        return async_sessionmaker(bind=bind, expire_on_commit=False, class_=AsyncSession)
+    sync_bind = session.get_bind()
+    if sync_bind is not None:
+        return async_sessionmaker(bind=AsyncEngine(sync_bind), expire_on_commit=False, class_=AsyncSession)
+    return AsyncSessionLocal
 
 
 async def _save_assistant(session: AsyncSession, session_id: int, state: dict[str, Any]) -> ChatMessage:
@@ -187,87 +215,116 @@ async def chat_stream(
     chat_session, user_message = await _prepare(payload, user, session)
     thread_id = f"session-{chat_session.id}-turn-{user_message.id}"
     graph = _graph(request)
+    coordination = _coordination(request)
+    manager = _stream_manager(request)
+
+    def _schedule_memory(uid: int, sid: int, user_msg: str, assistant_ans: str) -> None:
+        _schedule_memory_extraction(
+            request,
+            user_id=uid,
+            session_id=sid,
+            user_message=user_msg,
+            assistant_answer=assistant_ans,
+        )
+
+    run_id = await manager.start_run(
+        session_id=chat_session.id,
+        user=user,
+        message=payload.message,
+        retrieval_mode=payload.retrieval_mode,
+        thread_id=thread_id,
+        graph=graph,
+        coordination=coordination,
+        session_factory=_session_factory_for_request(session),
+        memory_scheduler=_schedule_memory,
+    )
 
     async def events():
-        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
-
-        async def token_callback(delta: str) -> None:
-            await queue.put(("token", {"delta": delta}))
-
-        async def event_callback(event: str, node: str, data: dict[str, Any]) -> None:
-            await queue.put((event, {"node": node, **data}))
-
-        async def execute() -> None:
-            try:
-                state = await graph.run(
-                    payload.message,
-                    session_id=chat_session.id,
-                    user=user,
-                    session=session,
-                    retrieval_mode=payload.retrieval_mode,
-                    thread_id=thread_id,
-                    token_callback=token_callback,
-                    event_callback=event_callback,
-                )
-                assistant = await _save_assistant(session, chat_session.id, state)
-                if state.get("interrupted"):
-                    interrupt_payload = state.get("interrupt_payload", {})
-                    await queue.put(("approval_required", {
-                        **interrupt_payload,
-                        "approval_id": interrupt_payload.get("approval_id"),
-                        "message_id": assistant.id,
-                    }))
-                    await queue.put(("done", {
-                        "session_id": chat_session.id,
-                        "message_id": assistant.id,
-                        "answer": assistant.content,
-                        "evidence": state.get("evidence_map", {}),
-                        "trace": state.get("trace", []),
-                        "usage": state.get("usage", {}),
-                        "guard_flags": state.get("guard_flags", []),
-                        "llm_calls": state.get("llm_calls", []),
-                        "context_metrics": state.get("context_metrics", {}),
-                        "trace_edges": state.get("trace_edges", []),
-                        "status": "pending_approval",
-                    }))
-                    return
-                _schedule_memory_extraction(
-                    request,
-                    user_id=user.id,
-                    session_id=chat_session.id,
-                    user_message=payload.message,
-                    assistant_answer=assistant.content,
-                )
-                await queue.put(("evidence", {"evidence": state.get("evidence_map", {})}))
-                await queue.put(("done", {
-                    "session_id": chat_session.id,
-                    "message_id": assistant.id,
-                    "answer": state.get("answer", ""),
-                    "usage": state.get("usage", {}),
-                    "guard_flags": state.get("guard_flags", []),
-                    "evidence": state.get("evidence_map", {}),
-                    "trace": state.get("trace", []),
-                    "llm_calls": state.get("llm_calls", []),
-                    "context_metrics": state.get("context_metrics", {}),
-                    "trace_edges": state.get("trace_edges", []),
-                    "status": "completed",
-                }))
-            except Exception as exc:
-                await session.rollback()
-                msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-                await queue.put(("error", {"message": msg}))
-
-        yield {"event": "session_info", "data": json.dumps({"session_id": chat_session.id}, ensure_ascii=False)}
-        task = asyncio.create_task(execute())
-        try:
-            while True:
-                event, data = await queue.get()
-                yield {"event": event, "data": json.dumps(data, ensure_ascii=False, default=str)}
-                if event in {"done", "error"}:
-                    break
-        finally:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        async for item in manager.iter_events(
+            run_id,
+            coordination=coordination,
+            after_id=0,
+            is_disconnected=request.is_disconnected,
+        ):
+            yield {
+                "id": str(item["id"]),
+                "event": item["event"],
+                "data": json.dumps(item["data"], ensure_ascii=False, default=str),
+            }
 
     return EventSourceResponse(events())
+
+
+@router.get("/runs/{run_id}/stream")
+async def resume_chat_stream(
+    run_id: str,
+    request: Request,
+    after_id: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    user: AppUser = Depends(current_user),
+):
+    """Reconnect to an active or recently finished chat stream from Last-Event-ID without losing tokens."""
+    coordination = _coordination(request)
+    manager = _stream_manager(request)
+    meta = await manager.get_run_meta(run_id, coordination=coordination)
+    if meta is None:
+        raise HTTPException(404, detail="Chat stream run not found or expired")
+    if int(meta.get("user_id", -1)) != user.id:
+        raise HTTPException(403, detail="Not authorized to access this stream run")
+
+    effective_after = after_id
+    if last_event_id and last_event_id.strip().isdigit():
+        effective_after = max(effective_after, int(last_event_id.strip()))
+
+    async def events():
+        async for item in manager.iter_events(
+            run_id,
+            coordination=coordination,
+            after_id=effective_after,
+            is_disconnected=request.is_disconnected,
+        ):
+            yield {
+                "id": str(item["id"]),
+                "event": item["event"],
+                "data": json.dumps(item["data"], ensure_ascii=False, default=str),
+            }
+
+    return EventSourceResponse(events())
+
+
+@router.post("/runs/{run_id}/stop")
+async def stop_chat_stream(
+    run_id: str,
+    request: Request,
+    user: AppUser = Depends(current_user),
+):
+    """Gracefully stop an active chat generation while preserving already-generated partial content in DB."""
+    coordination = _coordination(request)
+    manager = _stream_manager(request)
+    result = await manager.stop_run(run_id, user_id=user.id, coordination=coordination)
+    if result.get("forbidden"):
+        raise HTTPException(403, detail="Not authorized to stop this stream run")
+    if not result.get("found"):
+        raise HTTPException(404, detail="Chat stream run not found")
+    return result
+
+
+@router.get("/sessions/{session_id}/active-run")
+async def get_active_chat_run(
+    session_id: int,
+    request: Request,
+    user: AppUser = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Allow frontend to detect and seamlessly reconnect to an in-flight stream after page refresh or tab switch."""
+    owned = (await session.execute(
+        select(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == user.id)
+    )).scalar_one_or_none()
+    if owned is None:
+        raise HTTPException(404, detail="Session not found")
+    meta = await _stream_manager(request).get_active_session_run(
+        session_id,
+        user_id=user.id,
+        coordination=_coordination(request),
+    )
+    return {"active": meta is not None, "run": meta}
