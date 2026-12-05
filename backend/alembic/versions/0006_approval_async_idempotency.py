@@ -47,23 +47,38 @@ def upgrade():
     if "ix_approval_requests_idempotency_key" not in approval_indexes:
         op.create_index("ix_approval_requests_idempotency_key", "approval_requests", ["idempotency_key"])
 
-    # Physical unique index on risk_alert_tickets.approval_request_id guarantees 0 duplicate tickets per approval.
-    ticket_indexes = {idx["name"] for idx in inspector.get_indexes("risk_alert_tickets")}
-    ticket_uniques = {uc["name"] for uc in inspector.get_unique_constraints("risk_alert_tickets")}
-    if (
-        "uq_risk_alert_tickets_approval_request_id" not in ticket_indexes
-        and "uq_risk_alert_tickets_approval_request_id" not in ticket_uniques
-    ):
-        op.create_index(
-            "uq_risk_alert_tickets_approval_request_id",
-            "risk_alert_tickets",
-            ["approval_request_id"],
-            unique=True,
+    # Keep distinct legacy tickets. Where the old index cannot represent them,
+    # 0008 will enforce uniqueness after assigning per-task keys.
+    op.execute(sa.text("""
+        DELETE FROM risk_alert_tickets WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY approval_request_id, client_id, alert_type, severity,
+                                 title, detail, created_by_user_id, status, created_at
+                    ORDER BY id
+                ) AS duplicate_number
+                FROM risk_alert_tickets WHERE approval_request_id IS NOT NULL
+            ) AS ranked WHERE duplicate_number > 1
         )
+    """))
+    repeated_approval = bind.execute(sa.text("""
+        SELECT approval_request_id FROM risk_alert_tickets
+        WHERE approval_request_id IS NOT NULL
+        GROUP BY approval_request_id HAVING COUNT(*) > 1 LIMIT 1
+    """)).first()
+    index_name = "uq_risk_alert_tickets_approval_request_id"
+    if repeated_approval is None and not any(
+        item["column_names"] == ["approval_request_id"]
+        for item in [*inspector.get_indexes("risk_alert_tickets"), *inspector.get_unique_constraints("risk_alert_tickets")]
+        if item.get("unique", True)
+    ):
+        op.create_index(index_name, "risk_alert_tickets", ["approval_request_id"], unique=True)
 
 
 def downgrade():
-    op.drop_index("uq_risk_alert_tickets_approval_request_id", table_name="risk_alert_tickets")
+    index_name = "uq_risk_alert_tickets_approval_request_id"
+    if any(index["name"] == index_name for index in sa.inspect(op.get_bind()).get_indexes("risk_alert_tickets")):
+        op.drop_index(index_name, table_name="risk_alert_tickets")
     op.drop_index("ix_approval_requests_idempotency_key", table_name="approval_requests")
     op.drop_index("ix_approval_requests_execution_status", table_name="approval_requests")
     for col in (

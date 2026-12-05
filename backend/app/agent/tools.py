@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import json
 from datetime import date, datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -116,6 +118,7 @@ class ToolCatalog:
         retrieval_mode: Literal["auto", "hybrid", "bm25"] = "auto",
         actor_user_id: int | None = None,
         approval_request_id: int | None = None,
+        task_key: str | None = None,
     ) -> Any:
         spec = TOOL_SPEC_BY_NAME[name]
         values = spec.input_model.model_validate(arguments)
@@ -138,9 +141,18 @@ class ToolCatalog:
                 raise ValueError("actor_user_id is required to create a risk alert ticket")
             existing: RiskAlertTicket | None = None
             if approval_request_id is not None:
-                existing = (await session.execute(
-                    select(RiskAlertTicket).where(RiskAlertTicket.approval_request_id == approval_request_id)
-                )).scalar_one_or_none()
+                if task_key is None:
+                    identity = json.dumps([values.client_id, values.alert_type, values.title], ensure_ascii=False)
+                    task_key = hashlib.sha256(identity.encode()).hexdigest()[:32]
+                if len(task_key) > 128:
+                    task_key = hashlib.sha256(task_key.encode()).hexdigest()
+                lookup = select(RiskAlertTicket).where(
+                    RiskAlertTicket.approval_request_id == approval_request_id,
+                    RiskAlertTicket.approval_task_key == task_key,
+                )
+                existing = (await session.execute(lookup)).scalar_one_or_none()
+            else:
+                task_key = None
             if existing is not None:
                 ticket = existing
                 deduplicated = True
@@ -151,6 +163,7 @@ class ToolCatalog:
                     **values.model_dump(),
                     created_by_user_id=actor_user_id,
                     approval_request_id=approval_request_id,
+                    approval_task_key=task_key,
                     status="open",
                     created_at=created_at,
                 )
@@ -165,9 +178,9 @@ class ToolCatalog:
                 except IntegrityError:
                     if approval_request_id is None:
                         raise
-                    ticket = (await session.execute(
-                        select(RiskAlertTicket).where(RiskAlertTicket.approval_request_id == approval_request_id)
-                    )).scalar_one()
+                    ticket = (await session.execute(lookup)).scalar_one_or_none()
+                    if ticket is None:
+                        raise
                     deduplicated = True
             result = {
                 "ticket_no": ticket.ticket_no,

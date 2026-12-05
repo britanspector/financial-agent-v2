@@ -10,7 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.graph import FinancialAgentGraph
-from app.core.redis_client import CoordinationStore
+from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import AppUser, ApprovalRequest, ChatMessage
 from app.services.audit import AuditService
 
@@ -19,6 +19,10 @@ MemoryScheduler = Callable[[int, int, str, str], None]
 
 def approval_event_channel(approval_id: int) -> str:
     return f"approval:events:{approval_id}"
+
+
+def _lease_key(approval_id: int) -> str:
+    return f"approval:lease:{approval_id}"
 
 
 def _approval_snapshot(approval: ApprovalRequest) -> dict[str, Any]:
@@ -93,23 +97,32 @@ class ApprovalResumeWorker:
         session_factory: async_sessionmaker[AsyncSession],
     ) -> list[int]:
         """Re-enqueue approvals left in queued/running state after a server crash or restart."""
-        recovered: list[int] = []
         async with session_factory() as session:
-            rows = list((await session.execute(
-                select(ApprovalRequest)
+            candidates = list(await session.scalars(
+                select(ApprovalRequest.id)
                 .where(
                     ApprovalRequest.status.in_(("approved", "rejected")),
                     ApprovalRequest.execution_status.in_(("queued", "running")),
                 )
                 .order_by(ApprovalRequest.id)
-            )).scalars())
-            for row in rows:
-                if row.execution_status == "running":
-                    row.execution_status = "queued"
-                    row.version += 1
-                recovered.append(row.id)
-            if recovered:
-                await session.commit()
+            ))
+        recovered = []
+        for approval_id in candidates:
+            try:
+                async with coordination.distributed_lock(_lease_key(approval_id)) as token:
+                    if token is None:
+                        continue
+                    async with session_factory() as session:
+                        row = await session.get(ApprovalRequest, approval_id)
+                        if row is None or row.execution_status not in {"queued", "running"}:
+                            continue
+                        if row.execution_status == "running":
+                            row.execution_status = "queued"
+                            row.version += 1
+                            await session.commit()
+                        recovered.append(approval_id)
+            except CoordinationUnavailableError:
+                break
         for approval_id in recovered:
             self.enqueue(
                 approval_id,
@@ -129,7 +142,7 @@ class ApprovalResumeWorker:
         memory_scheduler: MemoryScheduler | None = None,
     ) -> dict[str, Any]:
         """Atomically claim a queued approval, resume the LangGraph thread, and persist outcome."""
-        async with coordination.distributed_lock(f"lock:approval:exec:{approval_id}", ttl_seconds=120) as token:
+        async with coordination.worker_lease(_lease_key(approval_id)) as token:
             if token is None:
                 return {"skipped": True, "reason": "execution_lock_held"}
 

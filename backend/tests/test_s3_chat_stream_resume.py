@@ -1,6 +1,8 @@
 import asyncio
+import secrets
 import json
 import re
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,10 @@ from app.core.security import hash_password
 from app.db.models import AppUser, Base
 from app.db.session import get_session
 from app.main import app
+from app.services import chat_stream_manager as chat_manager_module
 from app.services.chat_stream_manager import ChatStreamManager
+
+ADVISOR_PASSWORD = secrets.token_urlsafe(12)
 
 
 def _parse_sse(raw: str) -> list[dict[str, Any]]:
@@ -120,13 +125,13 @@ async def stream_env(tmp_path: Path):
         session.add_all([
             AppUser(
                 username="advisor_s3",
-                password_hash=hash_password("Advisor123!"),
+                password_hash=hash_password(ADVISOR_PASSWORD),
                 role="advisor",
                 allowed_client_ids=["syn-user-0001"],
             ),
             AppUser(
                 username="other_s3",
-                password_hash=hash_password("Advisor123!"),
+                password_hash=hash_password(ADVISOR_PASSWORD),
                 role="advisor",
                 allowed_client_ids=["syn-user-0002"],
             ),
@@ -148,9 +153,9 @@ async def stream_env(tmp_path: Path):
     app.dependency_overrides[get_session] = override_session
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        login1 = await client.post("/api/auth/login", json={"username": "advisor_s3", "password": "Advisor123!"})
+        login1 = await client.post("/api/auth/login", json={"username": "advisor_s3", "password": ADVISOR_PASSWORD})
         headers1 = {"Authorization": f"Bearer {login1.json()['access_token']}"}
-        login2 = await client.post("/api/auth/login", json={"username": "other_s3", "password": "Advisor123!"})
+        login2 = await client.post("/api/auth/login", json={"username": "other_s3", "password": ADVISOR_PASSWORD})
         headers2 = {"Authorization": f"Bearer {login2.json()['access_token']}"}
         yield client, headers1, headers2, mgr
 
@@ -203,7 +208,8 @@ async def test_stream_emits_sequential_ids_and_replays_from_last_event_id(stream
 
 
 @pytest.mark.asyncio
-async def test_active_run_discovery_and_graceful_stop_persists_partial_content(stream_env):
+@pytest.mark.parametrize("remote", [False, True])
+async def test_active_run_discovery_and_graceful_stop_persists_partial_content(stream_env, monkeypatch, remote):
     client, headers1, _, _ = stream_env
     slow_graph = PausableSlowGraph()
     app.state.agent_graph = slow_graph
@@ -231,10 +237,13 @@ async def test_active_run_discovery_and_graceful_stop_persists_partial_content(s
     run_id = active_body["run"]["run_id"]
 
     # Gracefully stop the run mid-stream.
-    stop_resp = await client.post(f"/api/chat/runs/{run_id}/stop", headers=headers1)
+    with monkeypatch.context() as patch:
+        if remote:
+            patch.setattr(app.state, "chat_stream_manager", ChatStreamManager())
+        stop_resp = await client.post(f"/api/chat/runs/{run_id}/stop", headers=headers1)
     assert stop_resp.status_code == 200
     assert stop_resp.json()["stopped"] is True
-    assert stop_resp.json()["status"] == "stopped_by_user"
+    assert stop_resp.json()["status"] == ("stopping" if remote else "stopped_by_user")
 
     # Original SSE stream should finish cleanly with done(status="stopped_by_user") and partial answer.
     stream_resp = await asyncio.wait_for(stream_task, timeout=5.0)
@@ -257,3 +266,52 @@ async def test_active_run_discovery_and_graceful_stop_persists_partial_content(s
     after_active = await client.get(f"/api/chat/sessions/{session_id}/active-run", headers=headers1)
     assert after_active.status_code == 200
     assert after_active.json()["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_chat_subscription_delivers_live_event_after_heartbeat(monkeypatch):
+    coordination = CoordinationStore(redis_url="")
+    manager = ChatStreamManager()
+    monkeypatch.setattr(chat_manager_module, "SSE_HEARTBEAT_SECONDS", 0.01)
+    channel = "chat:stream:notify:idle"
+    async with aclosing(manager.iter_events("idle", coordination=coordination)) as events:
+        assert (await asyncio.wait_for(anext(events), timeout=1))["event"] == "ping"
+        done = {"id": 1, "event": "done", "data": {}}
+        # Publish without appending to the replay log so only the original subscription can deliver it.
+        await coordination.publish_event(channel, done)
+        assert await asyncio.wait_for(anext(events), timeout=1) == done
+
+
+@pytest.mark.asyncio
+async def test_stop_after_final_commit_keeps_one_assistant_message(stream_env, monkeypatch):
+    client, headers, _, _ = stream_env
+    app.state.agent_graph = MultiTokenGraph()
+    persisted = asyncio.Event()
+    release = asyncio.Event()
+    save = chat_manager_module._save_assistant_message
+
+    async def pause_after_commit(*args):
+        message = await save(*args)
+        persisted.set()
+        await release.wait()
+        return message
+
+    monkeypatch.setattr(chat_manager_module, "_save_assistant_message", pause_after_commit)
+    created = await client.post("/api/sessions", headers=headers, json={"title": "Final commit"})
+    session_id = created.json()["id"]
+    stream = asyncio.create_task(client.post(
+        "/api/chat/stream", headers=headers, json={"session_id": session_id, "message": "Generate"},
+    ))
+    try:
+        await asyncio.wait_for(persisted.wait(), timeout=2)
+        active = await client.get(f"/api/chat/sessions/{session_id}/active-run", headers=headers)
+        run_id = active.json()["run"]["run_id"]
+        stopped = await client.post(f"/api/chat/runs/{run_id}/stop", headers=headers)
+        assert stopped.status_code == 200
+        assert stopped.json()["stopped"] is False
+    finally:
+        release.set()
+        response = await asyncio.wait_for(stream, timeout=2)
+    assert _parse_sse(response.text)[-1]["payload"]["status"] == "completed"
+    messages = await client.get(f"/api/sessions/{session_id}/messages", headers=headers)
+    assert [row["role"] for row in messages.json()] == ["user", "assistant"]

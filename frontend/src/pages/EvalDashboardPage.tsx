@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, AlertTriangle, BarChart3, Check, ChevronDown, ClipboardCheck, Clock3, Copy, Database, Gauge, LoaderCircle, Play, RefreshCw, RotateCcw, Search, ShieldAlert, SlidersHorizontal, Square, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -162,9 +162,53 @@ function NewRunPanel({ open, submitting, onClose, onSubmit }: { open: boolean; s
 
 export function EvalDashboardPage() {
   const [tab, setTab] = useState<DashboardTab>("overview"); const [runs, setRuns] = useState<EvalRunOut[]>([]); const [rubrics, setRubrics] = useState<RubricOut[]>([]); const [dataset, setDataset] = useState<GoldenDatasetOut | null>(null); const [activeRunId, setActiveRunId] = useState<number | null>(null); const [baselineId, setBaselineId] = useState<number | null>(null); const [detail, setDetail] = useState<EvalRunDetailOut | null>(null); const [loading, setLoading] = useState(true); const [detailLoading, setDetailLoading] = useState(false); const [error, setError] = useState<string | null>(null); const [newRunOpen, setNewRunOpen] = useState(false); const [submitting, setSubmitting] = useState(false); const [actionBusy, setActionBusy] = useState(false); const [liveEvent, setLiveEvent] = useState<EvalProgressEvent | null>(null);
-  const load = useCallback(async () => { setLoading(true); setError(null); try { const [nextRuns, nextRubrics, nextDataset] = await Promise.all([listEvalRuns(), listEvalRubrics(), getEvalDataset()]); setRuns(nextRuns); setRubrics(nextRubrics); setDataset(nextDataset); setActiveRunId((current) => current && nextRuns.some((run) => run.id === current) ? current : nextRuns[0]?.id ?? null); } catch (reason) { setError(reason instanceof Error ? reason.message : "评测看板加载失败"); } finally { setLoading(false); } }, []);
+  const selectedRunId = useRef<number | null>(null);
+  const detailRequest = useRef(0);
+
+  const selectRun = useCallback((id: number | null) => {
+    if (selectedRunId.current === id) return;
+    selectedRunId.current = id;
+    detailRequest.current += 1;
+    setActiveRunId(id);
+    setDetail(null);
+    setLiveEvent(null);
+    setDetailLoading(id !== null);
+  }, []);
+  const loadRunDetail = useCallback(async (id: number) => {
+    if (selectedRunId.current !== id) return;
+    const sequence = ++detailRequest.current;
+    const isCurrent = () => selectedRunId.current === id && detailRequest.current === sequence;
+    try {
+      const fresh = await getEvalRun(id);
+      if (!isCurrent()) return;
+      setDetail(fresh);
+      setRuns((previous) => previous.map((run) => run.id === fresh.id ? fresh : run));
+    } catch (reason) {
+      if (isCurrent()) setError(reason instanceof Error ? reason.message : "??????????");
+    } finally {
+      if (isCurrent()) setDetailLoading(false);
+    }
+  }, []);
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [nextRuns, nextRubrics, nextDataset] = await Promise.all([listEvalRuns(), listEvalRubrics(), getEvalDataset()]);
+      setRuns(nextRuns);
+      setRubrics(nextRubrics);
+      setDataset(nextDataset);
+      if (!nextRuns.some((run) => run.id === selectedRunId.current)) selectRun(nextRuns[0]?.id ?? null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "????????");
+    } finally {
+      setLoading(false);
+    }
+  }, [selectRun]);
   useEffect(() => { void load(); }, [load]);
-  useEffect(() => { setLiveEvent(null); if (activeRunId == null) { setDetail(null); return; } let cancelled = false; setDetail(null); setDetailLoading(true); void getEvalRun(activeRunId).then((next) => { if (!cancelled) setDetail(next); }).catch((reason) => { if (!cancelled) setError(reason instanceof Error ? reason.message : "评测运行详情加载失败"); }).finally(() => { if (!cancelled) setDetailLoading(false); }); return () => { cancelled = true; }; }, [activeRunId]);
+  useEffect(() => {
+    if (activeRunId !== null) void loadRunDetail(activeRunId);
+    return () => { detailRequest.current += 1; };
+  }, [activeRunId, loadRunDetail]);
   const activeRun = runs.find((run) => run.id === activeRunId) ?? detail;
   const activeStatus = activeRun?.status ?? "completed";
   useEffect(() => {
@@ -173,6 +217,7 @@ export function EvalDashboardPage() {
     void subscribeEvalEvents(
       activeRunId,
       (evt) => {
+        if (controller.signal.aborted || selectedRunId.current !== evt.run_id) return;
         setLiveEvent(evt);
         setRuns((prev) =>
           prev.map((run) =>
@@ -192,25 +237,28 @@ export function EvalDashboardPage() {
           ),
         );
         if (evt.event === "case_completed" || evt.status === "completed" || evt.status === "failed" || evt.status === "cancelled") {
-          void getEvalRun(evt.run_id).then((fresh) => {
-            setDetail(fresh);
-            setRuns((prev) => prev.map((run) => (run.id === fresh.id ? fresh : run)));
-          }).catch(() => undefined);
+          void loadRunDetail(evt.run_id);
         }
       },
       controller.signal,
     );
     return () => controller.abort();
-  }, [activeRunId, activeStatus]);
+  }, [activeRunId, activeStatus, loadRunDetail]);
   const autoBaselineId = activeRun?.version_tag.startsWith("v2") ? runs.find((run) => run.version_tag === "v1-baseline" && run.id !== activeRun.id)?.id ?? null : null;
   useEffect(() => { setBaselineId(autoBaselineId); }, [activeRun?.id, activeRun?.version_tag, autoBaselineId]);
   const baseline = runs.find((run) => run.id === baselineId) ?? null;
-  function applyRunUpdate(next: EvalRunDetailOut) { setDetail(next); setRuns((current) => current.map((run) => run.id === next.id ? next : run)); }
+  function applyRunUpdate(next: EvalRunDetailOut) {
+    if (selectedRunId.current === next.id) {
+      detailRequest.current += 1;
+      setDetailLoading(false);
+      setDetail(next);
+    }
+    setRuns((current) => current.map((run) => run.id === next.id ? next : run)); }
   async function submitRun(input: { name: string; preset: RunPreset; mode: EvalMode; domain: string; limit: number; concurrency: number }) {
     setSubmitting(true); setError(null);
     try {
       const created = await createEvalRun({ name: input.name.trim(), version_tag: input.preset === "v1-baseline" ? "v1-baseline" : "v2-full-agent", mode: input.mode, domain_filter: input.domain === "all" ? null : input.domain, limit: input.limit, concurrency: input.concurrency });
-      setRuns((current) => [created, ...current.filter((run) => run.id !== created.id)]); setDetail(created); setActiveRunId(created.id); setNewRunOpen(false); setTab("overview");
+      setRuns((current) => [created, ...current.filter((run) => run.id !== created.id)]); selectRun(created.id); setDetail(created); setNewRunOpen(false); setTab("overview");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "发起评测失败"); }
     finally { setSubmitting(false); }
   }
@@ -230,16 +278,16 @@ export function EvalDashboardPage() {
     try {
       const child = await rerunFailedEvalCases(activeRun.id, { concurrency: Math.max(2, activeRun.concurrency || 4) });
       setRuns((current) => [child, ...current.filter((run) => run.id !== child.id)]);
+      selectRun(child.id);
       setDetail(child);
-      setActiveRunId(child.id);
       setTab("overview");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "发起失败补跑失败"); }
     finally { setActionBusy(false); }
   }
-  const failedForRerun = activeRun ? Math.max(activeRun.failed_cases, detail && detail.id === activeRun.id ? detail.cases.filter((c) => c.overall_pass !== true).length : 0) : 0;
+  const failedForRerun = activeRun ? Math.max(activeRun.failed_cases, detail?.cases.filter((c) => c.overall_pass !== true).length ?? 0) + Math.max(0, activeRun.total_cases - activeRun.completed_cases) : 0;
   const canRerunFailed = Boolean(activeRun && (activeRun.status === "completed" || activeRun.status === "failed" || activeRun.status === "cancelled") && failedForRerun > 0);
   const progressPct = activeRun && activeRun.total_cases > 0 ? Math.min(100, Math.round((activeRun.completed_cases / activeRun.total_cases) * 100)) : 0;
-  return <section className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 xl:p-8"><div className="mx-auto max-w-[1680px] space-y-5"><div className="flex flex-wrap items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-xl font-semibold text-slate-950">CNT+RED Eval Dashboard</h2><Badge className="border-indigo-200 bg-indigo-50 text-indigo-700">S2 Async</Badge>{dataset && <Badge>{dataset.total} 条黄金用例</Badge>}</div><p className="mt-1 text-sm text-slate-500">工业级六层评测、有界并发异步调度、SSE 实时进度与失败用例精准补跑。</p></div><div className="flex flex-wrap gap-2">{canRerunFailed && <Button variant="outline" disabled={actionBusy} onClick={() => void handleRerunFailed()} className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"><RotateCcw className="size-4" />仅补跑失败用例 ({failedForRerun})</Button>}<Button variant="outline" onClick={() => { void load(); if (activeRunId) void getEvalRun(activeRunId).then(setDetail).catch(() => undefined); }} disabled={loading}><RefreshCw className={cn("size-4", loading && "animate-spin")} />刷新</Button><Button onClick={() => setNewRunOpen((value) => !value)} className="bg-indigo-700 hover:bg-indigo-800"><Play className="size-4" />发起新评测</Button></div></div>
+  return <section className="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-4 sm:p-6 xl:p-8"><div className="mx-auto max-w-[1680px] space-y-5"><div className="flex flex-wrap items-start justify-between gap-4"><div><div className="flex flex-wrap items-center gap-2"><h2 className="text-xl font-semibold text-slate-950">CNT+RED Eval Dashboard</h2><Badge className="border-indigo-200 bg-indigo-50 text-indigo-700">S2 Async</Badge>{dataset && <Badge>{dataset.total} 条黄金用例</Badge>}</div><p className="mt-1 text-sm text-slate-500">工业级六层评测、有界并发异步调度、SSE 实时进度与失败用例精准补跑。</p></div><div className="flex flex-wrap gap-2">{canRerunFailed && <Button variant="outline" disabled={actionBusy} onClick={() => void handleRerunFailed()} className="border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"><RotateCcw className="size-4" />仅补跑失败用例 ({failedForRerun})</Button>}<Button variant="outline" onClick={() => { void load(); if (activeRunId !== null) void loadRunDetail(activeRunId); }} disabled={loading}><RefreshCw className={cn("size-4", loading && "animate-spin")} />刷新</Button><Button onClick={() => setNewRunOpen((value) => !value)} className="bg-indigo-700 hover:bg-indigo-800"><Play className="size-4" />发起新评测</Button></div></div>
     <NewRunPanel open={newRunOpen} submitting={submitting} onClose={() => setNewRunOpen(false)} onSubmit={submitRun} />
     {error && <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700"><AlertTriangle className="mt-0.5 size-4 shrink-0" /><span>{error}</span></div>}
     {activeRun && (activeRun.status === "queued" || activeRun.status === "running") && (
@@ -260,7 +308,7 @@ export function EvalDashboardPage() {
         )}
       </Card>
     )}
-    <Card className="p-4"><div className="grid gap-4 xl:grid-cols-[minmax(320px,1.4fr)_minmax(280px,1fr)_auto]"><label className="text-sm font-medium text-slate-600">Active EvalRun<div className="relative mt-2"><select value={activeRunId ?? ""} onChange={(event) => setActiveRunId(Number(event.target.value))} disabled={!runs.length} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">选择评测运行</option>{runs.map((run) => <option key={run.id} value={run.id}>[{runStatusMeta[run.status]?.label ?? run.status}] {run.name} · {run.version_tag} · {percent(run.overall_pass_rate)} · {dateTime(run.created_at)}</option>)}</select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-600">对比基准版本（可选）<div className="relative mt-2"><select value={baselineId ?? ""} onChange={(event) => setBaselineId(event.target.value ? Number(event.target.value) : null)} disabled={!activeRun} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">不对比</option>{runs.filter((run) => run.id !== activeRunId).map((run) => <option key={run.id} value={run.id}>{run.name} · {run.version_tag} · {percent(run.overall_pass_rate)}</option>)}</select><SelectChevron /></div></label><div className="flex items-end gap-3 pb-1 text-xs text-slate-500">{activeRun && <><Badge variant={runStatusMeta[activeRun.status]?.variant ?? "default"}>{runStatusMeta[activeRun.status]?.label ?? activeRun.status}</Badge><span>{activeRun.mode === "live_qwen" ? `在线实测 · 并发 ×${activeRun.concurrency}` : "离线回放"}{activeRun.parent_run_id ? ` · 继承 Run #${activeRun.parent_run_id}` : ""}<br />Rubric {activeRun.rubric_version} · {activeRun.rubric_sha256.slice(0, 10)}…</span></>}</div></div></Card>
+    <Card className="p-4"><div className="grid gap-4 xl:grid-cols-[minmax(320px,1.4fr)_minmax(280px,1fr)_auto]"><label className="text-sm font-medium text-slate-600">Active EvalRun<div className="relative mt-2"><select value={activeRunId ?? ""} onChange={(event) => selectRun(event.target.value ? Number(event.target.value) : null)} disabled={!runs.length} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">选择评测运行</option>{runs.map((run) => <option key={run.id} value={run.id}>[{runStatusMeta[run.status]?.label ?? run.status}] {run.name} · {run.version_tag} · {percent(run.overall_pass_rate)} · {dateTime(run.created_at)}</option>)}</select><SelectChevron /></div></label><label className="text-sm font-medium text-slate-600">对比基准版本（可选）<div className="relative mt-2"><select value={baselineId ?? ""} onChange={(event) => setBaselineId(event.target.value ? Number(event.target.value) : null)} disabled={!activeRun} className="h-11 w-full appearance-none rounded-lg border border-slate-200 bg-white pl-3 pr-9 text-sm text-slate-800 outline-none focus:border-indigo-500"><option value="">不对比</option>{runs.filter((run) => run.id !== activeRunId).map((run) => <option key={run.id} value={run.id}>{run.name} · {run.version_tag} · {percent(run.overall_pass_rate)}</option>)}</select><SelectChevron /></div></label><div className="flex items-end gap-3 pb-1 text-xs text-slate-500">{activeRun && <><Badge variant={runStatusMeta[activeRun.status]?.variant ?? "default"}>{runStatusMeta[activeRun.status]?.label ?? activeRun.status}</Badge><span>{activeRun.mode === "live_qwen" ? `在线实测 · 并发 ×${activeRun.concurrency}` : "离线回放"}{activeRun.parent_run_id ? ` · 继承 Run #${activeRun.parent_run_id}` : ""}<br />Rubric {activeRun.rubric_version} · {activeRun.rubric_sha256.slice(0, 10)}…</span></>}</div></div></Card>
     <nav className="flex gap-1 overflow-x-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">{dashboardTabs.map((item) => <button key={item.id} type="button" onClick={() => setTab(item.id)} className={cn("shrink-0 rounded-lg px-4 py-2.5 text-sm font-medium transition", tab === item.id ? "bg-slate-900 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100")}>{item.label}</button>)}</nav>
     {loading ? <LoadingState /> : !activeRun && tab !== "rubrics" ? <EmptyRunState onCreate={() => setNewRunOpen(true)} /> : <>{detailLoading && tab === "cases" ? <LoadingState /> : tab === "overview" && activeRun ? <EvalOverview run={activeRun} baseline={baseline} /> : tab === "cases" && detail ? <EvalCases detail={detail} onRunUpdate={applyRunUpdate} /> : tab === "rubrics" ? <RubricBrowser rubrics={rubrics} /> : null}</>}
     <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 py-4 text-xs text-slate-400"><span>FinAgent V2 · CNT+RED Evaluation Control Plane</span><span>{dataset ? Object.entries(dataset.by_domain).map(([domain, count]) => `${evalDomainLabel(domain)} ${count}`).join(" · ") : ""}</span></footer>

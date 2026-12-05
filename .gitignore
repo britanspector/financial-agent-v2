@@ -19,6 +19,7 @@ venv/
 .pytest-tmp*/
 pytest-cache-files-*/
 .pip-tmp/
+.tmp_bench/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/

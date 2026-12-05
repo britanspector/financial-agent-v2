@@ -73,6 +73,7 @@ export function decodeEvent(event: ParsedSseEvent): ChatStreamEvent | null {
 async function consumeStreamResponse(
   response: Response,
   onEvent: (event: ChatStreamEvent, eventId?: number) => void | Promise<void>,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (response.status === 401) useAuthStore.getState().logout();
   if (!response.ok) {
@@ -81,11 +82,17 @@ async function consumeStreamResponse(
     throw new ApiError(typeof detail === "string" ? detail : `流式请求失败 (${response.status})`, response.status, detail);
   }
   if (!response.body) throw new Error("浏览器未提供可读的流式响应");
+  let terminal = false;
   for await (const parsed of parseSseLines(decodedChunks(response.body))) {
+    if (signal?.aborted) return;
     const event = decodeEvent(parsed);
     const numericId = parsed.id && /^\d+$/.test(parsed.id) ? Number(parsed.id) : undefined;
-    if (event) await onEvent(event, numericId);
+    if (event) {
+      terminal ||= event.type === "done" || event.type === "error" || event.type === "approval_required";
+      await onEvent(event, numericId);
+    }
   }
+  if (!terminal && !signal?.aborted) throw new Error("Chat stream disconnected before completion.");
 }
 
 export async function streamChat(
@@ -100,7 +107,7 @@ export async function streamChat(
     body: JSON.stringify(payload),
     signal,
   });
-  await consumeStreamResponse(response, onEvent);
+  await consumeStreamResponse(response, onEvent, signal);
 }
 
 export async function resumeChatStream(
@@ -118,7 +125,7 @@ export async function resumeChatStream(
     headers,
     signal,
   });
-  await consumeStreamResponse(response, onEvent);
+  await consumeStreamResponse(response, onEvent, signal);
 }
 
 export function stopChatStream(runId: string): Promise<{ found: boolean; stopped: boolean; status: string }> {

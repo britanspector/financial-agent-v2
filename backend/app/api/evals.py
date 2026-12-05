@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-import asyncio
+from contextlib import aclosing
 import json
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import require_policy
 from app.core.redis_client import CoordinationStore
 from app.db.models import AppUser, EvalCaseResult, EvalRun
-from app.db.session import AsyncSessionLocal, get_session
+from app.db.session import AsyncSessionLocal, get_session, session_factory_from
 from app.eval.metrics import compute_metrics
 from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
-from app.eval.runner import DOMAINS, VERSION_REPLAY_KEYS, dataset_summary, run_evaluation, select_eval_cases
-from app.eval.worker import EvalRunWorker, eval_event_channel
+from app.eval.runner import DOMAINS, VERSION_REPLAY_KEYS, _apply_metrics, dataset_summary, run_evaluation, select_eval_cases
+from app.eval.worker import EvalRunWorker, _run_progress_payload, eval_cancel_key, eval_event_channel
 from app.schemas import (
     EvalAttributionUpdate,
     EvalAttributionUpdateOut,
@@ -30,6 +30,10 @@ from app.schemas import (
     EvalRunDetailOut,
     EvalRunOut,
 )
+
+from app.services.sse import with_heartbeats
+
+SSE_HEARTBEAT_SECONDS = 15.0
 
 router = APIRouter(prefix="/api/evals", tags=["evaluations"])
 eval_manager = require_policy("manage:eval")
@@ -61,14 +65,6 @@ async def _detail(session: AsyncSession, run: EvalRun) -> EvalRunDetailOut:
     )).scalars())
     summary = EvalRunOut.model_validate(run).model_dump()
     return EvalRunDetailOut(**summary, cases=[EvalCaseResultOut.model_validate(case) for case in cases])
-
-
-def _apply_metrics(run: EvalRun, metrics: dict) -> None:
-    for field in (
-        "total_cases", "evaluable_cases", "overall_pass_rate", "funnel_metrics_json", "root_cause_json",
-        "domain_metrics_json", "kappa_json", "avg_latency_ms", "total_prompt_tokens", "total_cached_tokens", "cache_hit_rate",
-    ):
-        setattr(run, field, metrics[field])
 
 
 @router.get("/rubrics", response_model=list[EvalRubricOut])
@@ -147,6 +143,7 @@ async def create_run(
         rubric_sha256=rubric_fingerprint(rubrics),
         status="queued",
         total_cases=len(cases),
+        metrics_json={"selected_case_ids": [case["case_id"] for case in cases]},
         completed_cases=0,
         failed_cases=0,
         concurrency=payload.concurrency,
@@ -189,28 +186,19 @@ async def cancel_run(
     if run.status in {"completed", "failed", "cancelled"}:
         raise HTTPException(409, detail=f"Evaluation run is already in terminal state: {run.status}")
 
-    worker = _eval_worker(request)
-    worker.request_cancel(run_id)
-    run.status = "cancelled"
-    run.finished_at = datetime.now(timezone.utc)
+    cancelled = await session.execute(
+        update(EvalRun)
+        .where(EvalRun.id == run_id, EvalRun.status.in_(("queued", "running")))
+        .values(status="cancelled", finished_at=datetime.now(timezone.utc))
+    )
+    if not cancelled.rowcount:
+        raise HTTPException(409, detail="Evaluation run is already in a terminal state")
     await session.commit()
     await session.refresh(run)
-
-    await _coordination(request).publish_event(
-        eval_event_channel(run_id),
-        {
-            "event": "cancelled",
-            "run_id": run.id,
-            "status": run.status,
-            "total_cases": run.total_cases,
-            "completed_cases": run.completed_cases,
-            "failed_cases": run.failed_cases,
-            "overall_pass_rate": run.overall_pass_rate,
-            "avg_latency_ms": run.avg_latency_ms,
-            "cache_hit_rate": run.cache_hit_rate,
-            "error_message": run.error_message,
-        },
-    )
+    _eval_worker(request).request_cancel(run_id)
+    coordination = _coordination(request)
+    await coordination.set_stream_meta(eval_cancel_key(run_id), {"cancelled": True})
+    await coordination.publish_event(eval_event_channel(run_id), _run_progress_payload(run, event="cancelled"))
     return EvalRunOut.model_validate(run)
 
 
@@ -232,15 +220,18 @@ async def rerun_failed_cases(
     parent_cases = list((await session.execute(
         select(EvalCaseResult).where(EvalCaseResult.run_id == parent.id).order_by(EvalCaseResult.id)
     )).scalars())
-    if not parent_cases:
-        raise HTTPException(409, detail="Parent run has no persisted case results to rerun")
-
     passed_rows = [row for row in parent_cases if row.overall_pass is True]
     failed_case_ids = [row.case_id for row in parent_cases if row.overall_pass is not True]
-    if not failed_case_ids:
-        raise HTTPException(409, detail="Parent run has zero failed cases to rerun")
+    persisted_case_ids = {row.case_id for row in parent_cases}
+    selected_case_ids = (parent.metrics_json or {}).get("selected_case_ids", [])
+    missing_case_ids = [case_id for case_id in selected_case_ids if case_id not in persisted_case_ids]
+    retry_case_ids = list(dict.fromkeys(failed_case_ids + missing_case_ids))
+    if not retry_case_ids:
+        raise HTTPException(409, detail="Parent run has zero failed or unstarted cases to rerun")
 
-    cases_to_run = select_eval_cases(mode=parent.mode, case_ids=failed_case_ids)
+    cases_to_run = select_eval_cases(mode=parent.mode, case_ids=retry_case_ids)
+    if not cases_to_run:
+        raise HTTPException(409, detail="The cases to rerun are no longer in the evaluation dataset")
     rubrics = load_rubrics()
     child_name = (payload.name or f"{parent.name} · 失败补跑 ({len(cases_to_run)} 条)")[:200]
     use_async = payload.async_execution if payload.async_execution is not None else (parent.mode == "live_qwen")
@@ -252,13 +243,15 @@ async def rerun_failed_cases(
         domain_filter=parent.domain_filter,
         rubric_version="v1",
         rubric_sha256=rubric_fingerprint(rubrics),
-        status="queued" if use_async else "running",
+        status="queued",
         total_cases=len(passed_rows) + len(cases_to_run),
+        metrics_json={
+            "selected_case_ids": [row.case_id for row in passed_rows] + [case["case_id"] for case in cases_to_run],
+        },
         completed_cases=len(passed_rows),
         failed_cases=0,
         concurrency=payload.concurrency,
         parent_run_id=parent.id,
-        started_at=None if use_async else datetime.now(timezone.utc),
         created_by_user_id=user.id,
     )
     session.add(child)
@@ -297,7 +290,6 @@ async def rerun_failed_cases(
 
     await session.flush()
     _apply_metrics(child, compute_metrics(copied_rows))
-    child.total_cases = len(passed_rows) + len(cases_to_run)
     child.completed_cases = len(passed_rows)
     await session.commit()
     await session.refresh(child)
@@ -321,20 +313,23 @@ async def rerun_failed_cases(
         )
         return await _detail(session, child)
 
+    child_id = child.id
+    version_tag, mode, actor_user_id = parent.version_tag, parent.mode, user.id
+    await session.close()
     await worker.execute_run(
-        child.id,
+        child_id,
         cases_to_run,
-        version_tag=parent.version_tag,
-        mode=parent.mode,
+        version_tag=version_tag,
+        mode=mode,
         concurrency=payload.concurrency,
-        actor_user_id=user.id,
+        actor_user_id=actor_user_id,
         session_factory=_session_factory(request),
         coordination=_coordination(request),
         graph=graph,
         llm=llm,
     )
     session.expire_all()
-    refreshed = await session.get(EvalRun, child.id)
+    refreshed = await session.get(EvalRun, child_id)
     assert refreshed is not None
     return await _detail(session, refreshed)
 
@@ -351,40 +346,39 @@ async def stream_run_events(
     if run is None:
         raise HTTPException(404, detail="Evaluation run not found")
 
-    initial = {
-        "event": "snapshot",
-        "run_id": run.id,
-        "status": run.status,
-        "total_cases": run.total_cases,
-        "completed_cases": run.completed_cases,
-        "failed_cases": run.failed_cases,
-        "overall_pass_rate": run.overall_pass_rate,
-        "avg_latency_ms": run.avg_latency_ms,
-        "cache_hit_rate": run.cache_hit_rate,
-        "error_message": run.error_message,
-    }
+    session_factory = session_factory_from(session)
+    await session.close()
     coordination = _coordination(request)
     channel = eval_event_channel(run_id)
 
+    async def snapshot():
+        async with session_factory() as snapshot_session:
+            row = await snapshot_session.get(EvalRun, run_id)
+            return _run_progress_payload(row, event="snapshot") if row is not None else None
+
     async def event_generator():
-        yield {"event": "progress", "data": json.dumps(initial, ensure_ascii=False)}
-        if initial["status"] in {"completed", "failed", "cancelled"}:
-            return
         async with coordination.subscribe_events(channel) as stream:
-            iterator = stream.__aiter__()
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    payload = await asyncio.wait_for(iterator.__anext__(), timeout=15.0)
-                except asyncio.TimeoutError:
-                    yield {"event": "ping", "data": json.dumps({"run_id": run_id})}
-                    continue
-                except StopAsyncIteration:
-                    break
-                yield {"event": "progress", "data": json.dumps(payload, ensure_ascii=False)}
-                if payload.get("status") in {"completed", "failed", "cancelled"}:
-                    break
+            initial = await snapshot()
+            if initial is None:
+                return
+            yield {"event": "progress", "data": json.dumps(initial, ensure_ascii=False)}
+            terminal = {"completed", "failed", "cancelled"}
+            if initial["status"] in terminal:
+                return
+            async with aclosing(with_heartbeats(stream, SSE_HEARTBEAT_SECONDS)) as events:
+                async for payload in events:
+                    if await request.is_disconnected():
+                        return
+                    if payload is None:
+                        payload = await snapshot()
+                        if payload is None:
+                            return
+                        if payload["status"] not in terminal:
+                            yield {"event": "ping", "data": json.dumps({"run_id": run_id})}
+                            continue
+                    yield {"event": "progress", "data": json.dumps(payload, ensure_ascii=False)}
+                    if payload.get("status") in terminal:
+                        return
 
     return EventSourceResponse(event_generator())
 

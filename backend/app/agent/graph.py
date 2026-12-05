@@ -652,7 +652,11 @@ class FinancialAgentGraph:
                     }
                 else:
                     runnable.append(task)
-            executed = await asyncio.gather(*(self._execute_task(task, state, runtime.session) for task in runnable))
+            if any(task["tool_name"] == "create_risk_alert_ticket" for task in runnable):
+                # A risk write opens a savepoint and commits the shared session.
+                executed = [await self._execute_task(task, state, runtime.session) for task in runnable]
+            else:
+                executed = await asyncio.gather(*(self._execute_task(task, state, runtime.session) for task in runnable))
             new_executions += len(executed)
             for item in executed:
                 results[item["task_id"]] = item
@@ -683,6 +687,7 @@ class FinancialAgentGraph:
                     kwargs.update(
                         actor_user_id=_require_runtime().user.id,
                         approval_request_id=state.get("approval_context", {}).get("approval_id"),
+                        task_key=task["task_id"],
                     )
                 data = await self.tools.execute(task["tool_name"], task["arguments"], **kwargs)
                 return {

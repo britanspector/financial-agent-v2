@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
+from copy import deepcopy
+from unittest.mock import AsyncMock
 from collections import deque
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import MemorySaver
 from sqlalchemy import select
@@ -15,13 +19,16 @@ from sqlalchemy.pool import StaticPool
 
 from app.agent.graph import FinancialAgentGraph
 from app.agent.llm import LLMUsage, StreamChunk
-from app.core.redis_client import CoordinationStore
+from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.core.security import hash_password
 from app.db.models import AppUser, ApprovalRequest, Base, FIN_MODELS, RiskAlertTicket
 from app.db.session import get_session
 from app.main import app
 from app.services.approval_worker import ApprovalResumeWorker
 from app.services.knowledge import Evidence, SearchResponse
+
+ADVISOR_PASSWORD = secrets.token_urlsafe(12)
+COMPLIANCE_PASSWORD = secrets.token_urlsafe(12)
 
 
 class SlowOrFlakyLLM:
@@ -78,9 +85,9 @@ async def _build_env(*, stream_delay_s: float = 0.0, fail_stream_times: int = 0)
         await conn.run_sync(Base.metadata.create_all)
     async with factory() as session:
         session.add_all([
-            AppUser(username="advisor1", password_hash=hash_password("Advisor123!"), role="advisor", allowed_client_ids=["syn-user-0001"]),
-            AppUser(username="compliance1", password_hash=hash_password("Compliance123!"), role="compliance", allowed_client_ids=[]),
-            AppUser(username="compliance2", password_hash=hash_password("Compliance123!"), role="compliance", allowed_client_ids=[]),
+            AppUser(username="advisor1", password_hash=hash_password(ADVISOR_PASSWORD), role="advisor", allowed_client_ids=["syn-user-0001"]),
+            AppUser(username="compliance1", password_hash=hash_password(COMPLIANCE_PASSWORD), role="compliance", allowed_client_ids=[]),
+            AppUser(username="compliance2", password_hash=hash_password(COMPLIANCE_PASSWORD), role="compliance", allowed_client_ids=[]),
             FIN_MODELS["users"](user_id="syn-user-0001", name_alias="Client01", risk_level="medium"),
         ])
         await session.commit()
@@ -92,7 +99,9 @@ async def _build_env(*, stream_delay_s: float = 0.0, fail_stream_times: int = 0)
     return engine, factory, llm, graph, coord, worker
 
 
-async def _create_pending_risk_approval(client: AsyncClient, llm: SlowOrFlakyLLM, advisor_headers: dict[str, str]) -> int:
+async def _create_pending_risk_approval(
+    client: AsyncClient, llm: SlowOrFlakyLLM, advisor_headers: dict[str, str], *, multi_task: bool = False,
+) -> int:
     llm.responses.extend([
         {
             "extracted_entities": {"client_id": "syn-user-0001"},
@@ -114,6 +123,12 @@ async def _create_pending_risk_approval(client: AsyncClient, llm: SlowOrFlakyLLM
         },
         {"decision": "SUFFICIENT", "reason": "工单已创建", "missing_evidence": []},
     ])
+    if multi_task:
+        tasks = llm.responses[-2]["tasks"]
+        second = deepcopy(tasks[0])
+        second["task_id"] = "second-risk-ticket"
+        second["arguments"]["detail"] = "Additional documented risk trigger"
+        tasks.append(second)
     resp = await client.post("/api/chat", json={"message": "为 syn-user-0001 创建风险预警工单"}, headers=advisor_headers)
     assert resp.status_code == 200
     assert resp.json()["status"] == "pending_approval"
@@ -133,9 +148,9 @@ async def test_50_concurrent_approvals_zero_duplicate_tickets_and_fast_async_ack
     app.dependency_overrides[get_session] = override_session
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            advisor = await _login(client, "advisor1", "Advisor123!")
-            c1 = await _login(client, "compliance1", "Compliance123!")
-            c2 = await _login(client, "compliance2", "Compliance123!")
+            advisor = await _login(client, "advisor1", ADVISOR_PASSWORD)
+            c1 = await _login(client, "compliance1", COMPLIANCE_PASSWORD)
+            c2 = await _login(client, "compliance2", COMPLIANCE_PASSWORD)
             approval_id = await _create_pending_risk_approval(client, llm, advisor)
 
             # Fire 50 concurrent approval requests from two compliance officers without shared idempotency key.
@@ -189,8 +204,8 @@ async def test_idempotency_key_replay_returns_same_decision_without_duplicate_ex
     app.dependency_overrides[get_session] = override_session
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            advisor = await _login(client, "advisor1", "Advisor123!")
-            c1 = await _login(client, "compliance1", "Compliance123!")
+            advisor = await _login(client, "advisor1", ADVISOR_PASSWORD)
+            c1 = await _login(client, "compliance1", COMPLIANCE_PASSWORD)
             approval_id = await _create_pending_risk_approval(client, llm, advisor)
 
             idem_headers = {**c1, "Idempotency-Key": "client-retry-uuid-001"}
@@ -237,8 +252,8 @@ async def test_failure_injection_preserves_approval_and_compensation_retry_succe
     app.dependency_overrides[get_session] = override_session
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            advisor = await _login(client, "advisor1", "Advisor123!")
-            c1 = await _login(client, "compliance1", "Compliance123!")
+            advisor = await _login(client, "advisor1", ADVISOR_PASSWORD)
+            c1 = await _login(client, "compliance1", COMPLIANCE_PASSWORD)
             approval_id = await _create_pending_risk_approval(client, llm, advisor)
 
             resp = await client.post(
@@ -303,7 +318,8 @@ async def test_lock_compare_and_delete_prevents_releasing_other_callers_lock() -
 
 
 @pytest.mark.asyncio
-async def test_create_risk_alert_ticket_deduplicates_on_approval_request_id() -> None:
+@pytest.mark.parametrize("task_keys", [(None, None), ("first", "second")])
+async def test_create_risk_alert_ticket_deduplicates_by_approved_task(task_keys) -> None:
     engine, factory, _llm, graph, _coord, _worker = await _build_env()
     try:
         async with factory() as session:
@@ -314,25 +330,88 @@ async def test_create_risk_alert_ticket_deduplicates_on_approval_request_id() ->
                 "title": "维保预警",
                 "detail": "测试去重",
             }
-            first = await graph.tools.execute(
-                "create_risk_alert_ticket",
-                args,
-                session=session,
-                actor_user_id=1,
-                approval_request_id=999,
-            )
-            second = await graph.tools.execute(
-                "create_risk_alert_ticket",
-                args,
-                session=session,
-                actor_user_id=1,
-                approval_request_id=999,
-            )
-            await session.commit()
-            assert first["ticket_no"] == second["ticket_no"]
+            async def execute(key):
+                return await graph.tools.execute(
+                    "create_risk_alert_ticket", args, session=session, actor_user_id=1,
+                    approval_request_id=999, task_key=key,
+                )
+
+            first, second, replay = [await execute(key) for key in (*task_keys, task_keys[0])]
+            assert first["ticket_no"] == replay["ticket_no"]
             assert first["deduplicated"] is False
-            assert second["deduplicated"] is True
-            rows = list((await session.execute(select(RiskAlertTicket).where(RiskAlertTicket.approval_request_id == 999))).scalars())
-            assert len(rows) == 1
+            assert replay["deduplicated"] is True
+            assert (first["ticket_no"] == second["ticket_no"]) is (task_keys[0] == task_keys[1])
+            rows = list(await session.scalars(select(RiskAlertTicket).where(RiskAlertTicket.approval_request_id == 999)))
+            assert len(rows) == len(set(task_keys))
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_approval_fails_closed_when_configured_redis_errors(monkeypatch) -> None:
+    engine, factory, llm, graph, _coord, worker = await _build_env()
+    store = CoordinationStore(redis_url="redis://localhost")
+    store._redis = AsyncMock()
+    store._redis.get.side_effect = RedisConnectionError("offline")
+    store._redis.set.side_effect = RedisConnectionError("offline")
+    with pytest.raises(CoordinationUnavailableError, match="Redis lock service"):
+        await store.acquire_lock("lock:approval:decide:1")
+
+    monkeypatch.setitem(app.state._state, "agent_graph", graph)
+    monkeypatch.setitem(app.state._state, "coordination", store)
+    monkeypatch.setitem(app.state._state, "approval_worker", worker)
+    monkeypatch.setitem(app.state._state, "session_factory", factory)
+
+    async def override_session():
+        async with factory() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            advisor = await _login(client, "advisor1", ADVISOR_PASSWORD)
+            compliance = await _login(client, "compliance1", COMPLIANCE_PASSWORD)
+            approval_id = await _create_pending_risk_approval(client, llm, advisor)
+            response = await client.post(
+                f"/api/approvals/{approval_id}/decide", headers=compliance, json={"decision": "approved"},
+            )
+            assert response.status_code == 503
+            assert "Redis lock service" in response.json()["detail"]
+            state = await client.get(f"/api/approvals/{approval_id}", headers=compliance)
+            assert state.json()["status"] == "pending"
+    finally:
+        await worker.shutdown()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_one_approval_can_execute_two_risk_ticket_tasks(monkeypatch):
+    engine, factory, llm, graph, coord, worker = await _build_env()
+    monkeypatch.setitem(app.state._state, "agent_graph", graph)
+    monkeypatch.setitem(app.state._state, "coordination", coord)
+    monkeypatch.setitem(app.state._state, "approval_worker", worker)
+    monkeypatch.setitem(app.state._state, "session_factory", factory)
+
+    async def override_session():
+        async with factory() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, override_session)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            advisor = await _login(client, "advisor1", ADVISOR_PASSWORD)
+            compliance = await _login(client, "compliance1", COMPLIANCE_PASSWORD)
+            approval_id = await _create_pending_risk_approval(client, llm, advisor, multi_task=True)
+            result = await client.post(
+                f"/api/approvals/{approval_id}/decide?wait=true", headers=compliance, json={"decision": "approved"},
+            )
+            assert result.status_code == 200
+            assert result.json()["execution_status"] == "completed"
+        async with factory() as session:
+            tickets = list(await session.scalars(
+                select(RiskAlertTicket).where(RiskAlertTicket.approval_request_id == approval_id)
+            ))
+            assert {row.approval_task_key for row in tickets} == {"risk-ticket", "second-risk-ticket"}
+    finally:
+        await worker.shutdown()
         await engine.dispose()

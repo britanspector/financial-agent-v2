@@ -4,21 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import aclosing
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.graph import FinancialAgentGraph
 from app.agent.memory_store import extract_and_store_memories
 from app.api.deps import current_user
 from app.core.config import settings
-from app.core.redis_client import CoordinationStore
+from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import AppUser, ChatMessage, ChatSession
-from app.db.session import AsyncSessionLocal, get_session
+from app.db.session import AsyncSessionLocal, get_session, session_factory_from
 from app.schemas import ChatRequest, ChatResponse
 from app.services.chat_stream_manager import ChatStreamManager
 
@@ -80,16 +81,6 @@ def _stream_manager(request: Request) -> ChatStreamManager:
         manager = ChatStreamManager()
         request.app.state.chat_stream_manager = manager
     return manager
-
-
-def _session_factory_for_request(session: AsyncSession) -> async_sessionmaker[AsyncSession]:
-    bind = session.bind
-    if isinstance(bind, AsyncEngine):
-        return async_sessionmaker(bind=bind, expire_on_commit=False, class_=AsyncSession)
-    sync_bind = session.get_bind()
-    if sync_bind is not None:
-        return async_sessionmaker(bind=AsyncEngine(sync_bind), expire_on_commit=False, class_=AsyncSession)
-    return AsyncSessionLocal
 
 
 async def _save_assistant(session: AsyncSession, session_id: int, state: dict[str, Any]) -> ChatMessage:
@@ -227,32 +218,25 @@ async def chat_stream(
             assistant_answer=assistant_ans,
         )
 
-    run_id = await manager.start_run(
-        session_id=chat_session.id,
-        user=user,
-        message=payload.message,
-        retrieval_mode=payload.retrieval_mode,
-        thread_id=thread_id,
-        graph=graph,
-        coordination=coordination,
-        session_factory=_session_factory_for_request(session),
-        memory_scheduler=_schedule_memory,
-    )
-
-    async def events():
-        async for item in manager.iter_events(
-            run_id,
+    session_factory = session_factory_from(session)
+    session_id = chat_session.id
+    await session.close()
+    try:
+        run_id = await manager.start_run(
+            session_id=session_id,
+            user=user,
+            message=payload.message,
+            retrieval_mode=payload.retrieval_mode,
+            thread_id=thread_id,
+            graph=graph,
             coordination=coordination,
-            after_id=0,
-            is_disconnected=request.is_disconnected,
-        ):
-            yield {
-                "id": str(item["id"]),
-                "event": item["event"],
-                "data": json.dumps(item["data"], ensure_ascii=False, default=str),
-            }
+            session_factory=session_factory,
+            memory_scheduler=_schedule_memory,
+        )
+    except CoordinationUnavailableError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
 
-    return EventSourceResponse(events())
+    return EventSourceResponse(_chat_stream_events(request, manager, coordination, run_id))
 
 
 @router.get("/runs/{run_id}/stream")
@@ -262,11 +246,15 @@ async def resume_chat_stream(
     after_id: int = Query(default=0, ge=0),
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     user: AppUser = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
 ):
     """Reconnect to an active or recently finished chat stream from Last-Event-ID without losing tokens."""
     coordination = _coordination(request)
     manager = _stream_manager(request)
-    meta = await manager.get_run_meta(run_id, coordination=coordination)
+    try:
+        meta = await manager.get_run_meta(run_id, coordination=coordination)
+    except CoordinationUnavailableError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
     if meta is None:
         raise HTTPException(404, detail="Chat stream run not found or expired")
     if int(meta.get("user_id", -1)) != user.id:
@@ -276,20 +264,34 @@ async def resume_chat_stream(
     if last_event_id and last_event_id.strip().isdigit():
         effective_after = max(effective_after, int(last_event_id.strip()))
 
-    async def events():
-        async for item in manager.iter_events(
+    await session.close()
+
+    return EventSourceResponse(_chat_stream_events(request, manager, coordination, run_id, effective_after))
+
+
+async def _chat_stream_events(
+    request: Request,
+    manager: ChatStreamManager,
+    coordination: CoordinationStore,
+    run_id: str,
+    after_id: int = 0,
+):
+    try:
+        async with aclosing(manager.iter_events(
             run_id,
             coordination=coordination,
-            after_id=effective_after,
+            after_id=after_id,
             is_disconnected=request.is_disconnected,
-        ):
-            yield {
-                "id": str(item["id"]),
-                "event": item["event"],
-                "data": json.dumps(item["data"], ensure_ascii=False, default=str),
-            }
-
-    return EventSourceResponse(events())
+        )) as events:
+            async for item in events:
+                yield {
+                    "id": str(item["id"]),
+                    "event": item["event"],
+                    "data": json.dumps(item["data"], ensure_ascii=False, default=str),
+                }
+    except CoordinationUnavailableError:
+        # A premature EOF lets the client reconnect from its last delivered ID.
+        return
 
 
 @router.post("/runs/{run_id}/stop")
@@ -301,7 +303,10 @@ async def stop_chat_stream(
     """Gracefully stop an active chat generation while preserving already-generated partial content in DB."""
     coordination = _coordination(request)
     manager = _stream_manager(request)
-    result = await manager.stop_run(run_id, user_id=user.id, coordination=coordination)
+    try:
+        result = await manager.stop_run(run_id, user_id=user.id, coordination=coordination)
+    except CoordinationUnavailableError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
     if result.get("forbidden"):
         raise HTTPException(403, detail="Not authorized to stop this stream run")
     if not result.get("found"):
@@ -322,9 +327,12 @@ async def get_active_chat_run(
     )).scalar_one_or_none()
     if owned is None:
         raise HTTPException(404, detail="Session not found")
-    meta = await _stream_manager(request).get_active_session_run(
-        session_id,
-        user_id=user.id,
-        coordination=_coordination(request),
-    )
+    try:
+        meta = await _stream_manager(request).get_active_session_run(
+            session_id,
+            user_id=user.id,
+            coordination=_coordination(request),
+        )
+    except CoordinationUnavailableError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
     return {"active": meta is not None, "run": meta}

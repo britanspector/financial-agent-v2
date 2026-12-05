@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+from contextlib import aclosing, asynccontextmanager
 import json
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -16,12 +16,16 @@ from app.agent.graph import FinancialAgentGraph
 from app.api.chat import _schedule_memory_extraction
 from app.api.deps import current_user
 from app.core.rbac import PolicyDecision, authorize
-from app.core.redis_client import CoordinationStore
+from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import AppUser, ApprovalRequest, ChatMessage, RiskAlertTicket
-from app.db.session import AsyncSessionLocal, get_session
+from app.db.session import AsyncSessionLocal, get_session, session_factory_from
 from app.schemas import ApprovalDecisionIn, ApprovalDecisionResponse, ApprovalOut, RiskAlertTicketOut
-from app.services.approval_worker import ApprovalResumeWorker, approval_event_channel
+from app.services.approval_worker import ApprovalResumeWorker, _approval_snapshot, approval_event_channel
 from app.services.audit import AuditService
+
+from app.services.sse import with_heartbeats
+
+SSE_HEARTBEAT_SECONDS = 15.0
 
 router = APIRouter(prefix="/api", tags=["approvals"])
 
@@ -51,6 +55,15 @@ def _worker(request: Request) -> ApprovalResumeWorker:
 
 def _session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
     return getattr(request.app.state, "session_factory", AsyncSessionLocal)
+
+
+@asynccontextmanager
+async def _decision_lock(coordination: CoordinationStore, approval_id: int):
+    try:
+        async with coordination.distributed_lock(f"lock:approval:decide:{approval_id}") as token:
+            yield token
+    except CoordinationUnavailableError as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
 
 
 def _can_view(approval: ApprovalRequest, user: AppUser) -> bool:
@@ -226,7 +239,7 @@ async def decide_approval(
             return cached
 
     # Layer 2: Redis SETNX+TTL distributed mutex (Lua compare-and-delete on exit).
-    async with coordination.distributed_lock(f"lock:approval:decide:{approval_id}") as lock_token:
+    async with _decision_lock(coordination, approval_id) as lock_token:
         if lock_token is None:
             raise HTTPException(409, detail="Approval is currently being processed by another request")
 
@@ -379,7 +392,7 @@ async def retry_approval_execution(
     coordination = _coordination(request)
     worker = _worker(request)
 
-    async with coordination.distributed_lock(f"lock:approval:decide:{approval_id}") as lock_token:
+    async with _decision_lock(coordination, approval_id) as lock_token:
         if lock_token is None:
             raise HTTPException(409, detail="Approval is currently being processed by another request")
 
@@ -499,39 +512,39 @@ async def stream_approval_events(
     if not _can_view(approval, user):
         raise HTTPException(403, detail="Approval access denied")
 
-    initial_snapshot = {
-        "event": "snapshot",
-        "approval_id": approval.id,
-        "status": approval.status,
-        "execution_status": approval.execution_status,
-        "execution_error": approval.execution_error,
-        "retry_count": approval.retry_count,
-        "version": approval.version,
-        "session_id": approval.session_id,
-        "result_message_id": approval.result_message_id,
-    }
+    session_factory = session_factory_from(session)
+    await session.close()
     coordination = _coordination(request)
     channel = approval_event_channel(approval_id)
 
+    async def snapshot():
+        async with session_factory() as snapshot_session:
+            row = await snapshot_session.get(ApprovalRequest, approval_id)
+            return _approval_snapshot(row) | {"event": "snapshot"} if row is not None else None
+
     async def event_generator():
-        yield {"event": "status", "data": json.dumps(initial_snapshot, ensure_ascii=False)}
-        if initial_snapshot["execution_status"] in {"completed", "failed"}:
-            return
         async with coordination.subscribe_events(channel) as stream:
-            iterator = stream.__aiter__()
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    payload = await asyncio.wait_for(iterator.__anext__(), timeout=15.0)
-                except asyncio.TimeoutError:
-                    yield {"event": "ping", "data": json.dumps({"approval_id": approval_id})}
-                    continue
-                except StopAsyncIteration:
-                    break
-                yield {"event": "status", "data": json.dumps(payload, ensure_ascii=False)}
-                if payload.get("execution_status") in {"completed", "failed"}:
-                    break
+            initial = await snapshot()
+            if initial is None:
+                return
+            yield {"event": "status", "data": json.dumps(initial, ensure_ascii=False)}
+            terminal = {"completed", "failed"}
+            if initial["execution_status"] in terminal:
+                return
+            async with aclosing(with_heartbeats(stream, SSE_HEARTBEAT_SECONDS)) as events:
+                async for payload in events:
+                    if await request.is_disconnected():
+                        return
+                    if payload is None:
+                        payload = await snapshot()
+                        if payload is None:
+                            return
+                        if payload["execution_status"] not in terminal:
+                            yield {"event": "ping", "data": json.dumps({"approval_id": approval_id})}
+                            continue
+                    yield {"event": "status", "data": json.dumps(payload, ensure_ascii=False)}
+                    if payload.get("execution_status") in terminal:
+                        return
 
     return EventSourceResponse(event_generator())
 

@@ -48,12 +48,14 @@ export const MessageContent = memo(function MessageContent({
   content,
   messageId,
   className,
+  streaming = false,
 }: {
   content: string;
   messageId?: number;
   className?: string;
+  streaming?: boolean;
 }) {
-  const blocks = useMemo(() => splitMarkdownBlocks(content), [content]);
+  const blocks = useMemo(() => streaming ? splitMarkdownBlocks(content) : [content], [content, streaming]);
   return (
     <div className={cn("financial-markdown", className)}>
       {blocks.map((block, index) => (

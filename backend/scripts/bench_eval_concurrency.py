@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_ROOT))
+
+from scripts._benchmark_temp import benchmark_directory
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -23,53 +26,59 @@ from app.eval import worker as worker_mod
 from app.eval.worker import EvalRunWorker
 from app.main import app
 
+ADMIN_PASSWORD = secrets.token_urlsafe(12)
+
 
 async def run_benchmark() -> None:
-    tmp_db = Path(tempfile.gettempdir()) / f"finagent_eval_bench_{os.getpid()}_{time.time_ns()}.db"
+    with benchmark_directory() as temp_dir:
+        await _run_benchmark(temp_dir / "benchmark.db")
+
+
+async def _run_benchmark(tmp_db: Path) -> None:
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_db}", connect_args={"timeout": 30})
     factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    async with engine.begin() as conn:
-        await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
-        await conn.run_sync(Base.metadata.create_all)
-    async with factory() as session:
-        session.add(AppUser(username="admin1", password_hash=hash_password("Admin123!"), role="admin", allowed_client_ids=[]))
-        await session.commit()
-
-    coord = CoordinationStore()
-    backend_kind = await coord.startup()
+    coord = CoordinationStore(redis_url=os.getenv("BENCH_REDIS_URL", ""))
     eval_worker = EvalRunWorker()
-    app.state.session_factory = factory
-    app.state.coordination = coord
-    app.state.eval_worker = eval_worker
-
-    async def override_session():
-        async with factory() as s:
-            yield s
-
-    app.dependency_overrides[get_session] = override_session
-
     real_eval = worker_mod.evaluate_single_case
-    simulated_case_ms = 120  # simulates real network+LLM latency scaled down for fast benchmark
-    in_flight = 0
-    peak_in_flight = 0
-    call_counter = 0
-
-    async def paced_eval(session, **kwargs):
-        nonlocal in_flight, peak_in_flight, call_counter
-        call_counter += 1
-        in_flight += 1
-        peak_in_flight = max(peak_in_flight, in_flight)
-        try:
-            await asyncio.sleep(simulated_case_ms / 1000.0)
-            return await real_eval(session, **kwargs)
-        finally:
-            in_flight -= 1
-
-    worker_mod.evaluate_single_case = paced_eval  # type: ignore[assignment]
-
     try:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            await conn.run_sync(Base.metadata.create_all)
+        async with factory() as session:
+            session.add(AppUser(username="admin1", password_hash=hash_password(ADMIN_PASSWORD), role="admin", allowed_client_ids=[]))
+            await session.commit()
+
+        backend_kind = await coord.startup()
+        app.state.session_factory = factory
+        app.state.coordination = coord
+        app.state.eval_worker = eval_worker
+
+        async def override_session():
+            async with factory() as s:
+                yield s
+
+        app.dependency_overrides[get_session] = override_session
+
+        simulated_case_ms = 120  # simulates real network+LLM latency scaled down for fast benchmark
+        in_flight = 0
+        peak_in_flight = 0
+        call_counter = 0
+
+        async def paced_eval(session, **kwargs):
+            nonlocal in_flight, peak_in_flight, call_counter
+            call_counter += 1
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                await asyncio.sleep(simulated_case_ms / 1000.0)
+                return await real_eval(session, **kwargs)
+            finally:
+                in_flight -= 1
+
+        worker_mod.evaluate_single_case = paced_eval  # type: ignore[assignment]
+
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://bench") as client:
-            token = (await client.post("/api/auth/login", json={"username": "admin1", "password": "Admin123!"})).json()["access_token"]
+            token = (await client.post("/api/auth/login", json={"username": "admin1", "password": ADMIN_PASSWORD})).json()["access_token"]
             headers = {"Authorization": f"Bearer {token}"}
 
             # 1) Serial baseline (concurrency=1, 30 cases)
@@ -134,8 +143,6 @@ async def run_benchmark() -> None:
         await coord.shutdown()
         app.dependency_overrides.clear()
         await engine.dispose()
-        for suffix in ("", "-wal", "-shm"):
-            Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

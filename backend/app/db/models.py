@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, Index, Integer, String, Text, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -80,6 +80,14 @@ class ApprovalRequest(Base):
 
 class RiskAlertTicket(Base):
     __tablename__ = "risk_alert_tickets"
+    __table_args__ = (
+        Index(
+            "uq_risk_alert_tickets_approval_task", "approval_request_id", "approval_task_key",
+            unique=True,
+            postgresql_where=text("approval_request_id IS NOT NULL AND approval_task_key IS NOT NULL"),
+            sqlite_where=text("approval_request_id IS NOT NULL AND approval_task_key IS NOT NULL"),
+        ),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     ticket_no: Mapped[str] = mapped_column(String(40), unique=True)
     client_id: Mapped[str] = mapped_column(String(100), index=True)
@@ -88,7 +96,8 @@ class RiskAlertTicket(Base):
     title: Mapped[str] = mapped_column(String(200))
     detail: Mapped[str] = mapped_column(Text)
     created_by_user_id: Mapped[int] = mapped_column(Integer, index=True)
-    approval_request_id: Mapped[int | None] = mapped_column(Integer, nullable=True, unique=True)
+    approval_request_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    approval_task_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
@@ -122,6 +131,7 @@ class EvalRun(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     evaluable_cases: Mapped[int] = mapped_column(Integer, default=0)
     overall_pass_rate: Mapped[float] = mapped_column(Float, default=0.0)
     funnel_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)

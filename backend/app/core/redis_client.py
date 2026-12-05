@@ -1,7 +1,7 @@
 """Redis coordination client for distributed locks (SETNX+TTL + Lua release), idempotency, and pub/sub events.
 
-Gracefully degrades to an equivalent in-process async store when Redis is unconfigured or unavailable
-(for example during offline unit tests), while using real Redis in Docker/local/production runtimes.
+Uses process-local coordination when Redis is unconfigured. Distributed locks and replay require
+Redis when configured.
 """
 
 from __future__ import annotations
@@ -27,6 +27,18 @@ else
     return 0
 end
 """
+
+
+_RENEW_LUA_SCRIPT = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("expire", KEYS[1], ARGV[2])
+end
+return 0
+"""
+
+
+class CoordinationUnavailableError(RuntimeError):
+    """Configured Redis could not provide the requested coordination."""
 
 
 class _InMemoryStore:
@@ -68,6 +80,15 @@ class _InMemoryStore:
                 self._locks.pop(key, None)
                 return True
             return False
+
+    async def renew_lock(self, key: str, token: str, ttl_seconds: int) -> bool:
+        async with self._lock:
+            self._purge_expired()
+            current = self._locks.get(key)
+            if current is None or current[0] != token:
+                return False
+            self._locks[key] = (token, time.monotonic() + ttl_seconds)
+            return True
 
     async def get_idempotency(self, key: str) -> dict[str, Any] | None:
         async with self._lock:
@@ -133,7 +154,7 @@ class _InMemoryStore:
 
 
 class CoordinationStore:
-    """Unified async coordination facade backed by Redis with automatic in-memory fallback."""
+    """Unified async coordination facade backed by Redis with process-local support for offline use."""
 
     def __init__(self, redis_url: str | None = None) -> None:
         self.redis_url = redis_url if redis_url is not None else settings.redis_url
@@ -157,14 +178,12 @@ class CoordinationStore:
             socket_connect_timeout=2.0,
             socket_timeout=5.0,
         )
+        self._redis = client
         try:
             await client.ping()
-            self._redis = client
             self._backend_kind = "redis"
-        except Exception:
-            await client.aclose()
-            self._redis = None
-            self._backend_kind = "memory"
+        except RedisError:
+            self._backend_kind = "unavailable"
         return self._backend_kind
 
     async def shutdown(self) -> None:
@@ -173,15 +192,20 @@ class CoordinationStore:
             self._redis = None
         self._backend_kind = "memory"
 
-    async def acquire_lock(self, key: str, *, ttl_seconds: int | None = None) -> str | None:
+    async def acquire_lock(
+        self, key: str, *, ttl_seconds: int | None = None, fail_closed: bool = True,
+    ) -> str | None:
         ttl = ttl_seconds or settings.approval_lock_ttl_seconds
         if self._redis is not None:
             token = uuid4().hex
             try:
                 ok = await self._redis.set(key, token, nx=True, ex=max(1, ttl))
                 return token if ok else None
-            except RedisError:
-                pass
+            except RedisError as exc:
+                if self.redis_url and fail_closed:
+                    raise CoordinationUnavailableError("Redis lock service is unavailable") from exc
+        if self.redis_url and fail_closed:
+            raise CoordinationUnavailableError("Redis lock service is unavailable")
         return await self._memory.acquire_lock(key, ttl)
 
     async def release_lock(self, key: str, token: str) -> bool:
@@ -201,6 +225,37 @@ class CoordinationStore:
         finally:
             if token is not None:
                 await self.release_lock(key, token)
+
+    @asynccontextmanager
+    async def worker_lease(self, key: str, *, ttl_seconds: int = 120) -> AsyncIterator[str | None]:
+        async with self.distributed_lock(key, ttl_seconds=ttl_seconds) as token:
+            if token is None:
+                yield None
+                return
+
+            owner = asyncio.current_task()
+
+            async def renew() -> None:
+                while True:
+                    await asyncio.sleep(ttl_seconds / 3)
+                    try:
+                        if self._redis is None:
+                            extended = await self._memory.renew_lock(key, token, ttl_seconds)
+                        else:
+                            extended = await self._redis.eval(_RENEW_LUA_SCRIPT, 1, key, token, ttl_seconds)
+                    except RedisError:
+                        extended = False
+                    if not extended:
+                        if owner is not None:
+                            owner.cancel()
+                        return
+
+            renewal = asyncio.create_task(renew())
+            try:
+                yield token
+            finally:
+                renewal.cancel()
+                await asyncio.gather(renewal, return_exceptions=True)
 
     async def get_idempotency(self, key: str) -> dict[str, Any] | None:
         if self._redis is not None:
@@ -241,31 +296,35 @@ class CoordinationStore:
     @asynccontextmanager
     async def subscribe_events(self, channel: str) -> AsyncIterator[AsyncIterator[dict[str, Any]]]:
         if self._redis is not None:
-            pubsub = self._redis.pubsub()
-            try:
-                await pubsub.subscribe(channel)
-
-                async def redis_iterator() -> AsyncIterator[dict[str, Any]]:
-                    async for message in pubsub.listen():
-                        if message.get("type") != "message":
-                            continue
-                        data = message.get("data")
-                        if isinstance(data, str):
-                            try:
-                                yield json.loads(data)
-                            except json.JSONDecodeError:
-                                continue
-
-                yield redis_iterator()
-                return
-            except RedisError:
-                pass
-            finally:
+            async with self._redis.pubsub() as pubsub:
                 try:
-                    await pubsub.unsubscribe(channel)
-                    await pubsub.aclose()
-                except Exception:
+                    await pubsub.subscribe(channel)
+                    # Wait for Redis to acknowledge SUBSCRIBE before the caller takes a snapshot.
+                    ack = await pubsub.get_message(timeout=5.0)
+                    if ack is None or ack.get("type") != "subscribe":
+                        raise RedisError("Redis did not acknowledge subscription")
+                except RedisError:
                     pass
+                else:
+                    async def redis_iterator() -> AsyncIterator[dict[str, Any]]:
+                        while True:
+                            try:
+                                async for message in pubsub.listen():
+                                    if message.get("type") != "message":
+                                        continue
+                                    data = message.get("data")
+                                    if isinstance(data, str):
+                                        try:
+                                            yield json.loads(data)
+                                        except json.JSONDecodeError:
+                                            continue
+                                return
+                            except RedisError:
+                                # SSE heartbeats still check durable state while Redis reconnects.
+                                await asyncio.sleep(1)
+
+                    yield redis_iterator()
+                    return
         async with self._memory.subscribe_events(channel) as iterator:
             yield iterator
 
@@ -279,11 +338,15 @@ class CoordinationStore:
         if self._redis is not None:
             try:
                 raw = json.dumps(payload, ensure_ascii=False, default=str)
-                event_id = int(await self._redis.rpush(stream_key, raw))
-                await self._redis.expire(stream_key, max(1, ttl_seconds))
-                return event_id
-            except RedisError:
-                pass
+                async with self._redis.pipeline(transaction=True) as transaction:
+                    transaction.rpush(stream_key, raw)
+                    transaction.expire(stream_key, max(1, ttl_seconds))
+                    event_id, _ = await transaction.execute()
+                return int(event_id)
+            except RedisError as exc:
+                raise CoordinationUnavailableError("Redis stream replay is unavailable") from exc
+        if self.redis_url:
+            raise CoordinationUnavailableError("Redis stream replay is unavailable")
         return await self._memory.append_stream_event(stream_key, payload, ttl_seconds)
 
     async def read_stream_events(self, stream_key: str, *, after_id: int = 0) -> list[dict[str, Any]]:
@@ -300,8 +363,10 @@ class CoordinationStore:
                     except json.JSONDecodeError:
                         continue
                 return parsed
-            except RedisError:
-                pass
+            except RedisError as exc:
+                raise CoordinationUnavailableError("Redis stream replay is unavailable") from exc
+        if self.redis_url:
+            raise CoordinationUnavailableError("Redis stream replay is unavailable")
         return await self._memory.read_stream_events(stream_key, after_id)
 
     async def set_stream_meta(
@@ -310,20 +375,27 @@ class CoordinationStore:
         payload: dict[str, Any],
         *,
         ttl_seconds: int = 300,
+        require_redis: bool = False,
     ) -> None:
         if self._redis is not None:
             try:
                 await self._redis.set(meta_key, json.dumps(payload, ensure_ascii=False, default=str), ex=max(1, ttl_seconds))
                 return
-            except RedisError:
-                pass
+            except RedisError as exc:
+                if require_redis:
+                    raise CoordinationUnavailableError("Redis stream metadata is unavailable") from exc
+        if self.redis_url and require_redis:
+            raise CoordinationUnavailableError("Redis stream metadata is unavailable")
         await self._memory.set_stream_meta(meta_key, payload, ttl_seconds)
 
-    async def get_stream_meta(self, meta_key: str) -> dict[str, Any] | None:
+    async def get_stream_meta(self, meta_key: str, *, require_redis: bool = False) -> dict[str, Any] | None:
         if self._redis is not None:
             try:
                 raw = await self._redis.get(meta_key)
                 return json.loads(raw) if raw else None
-            except (RedisError, json.JSONDecodeError):
-                pass
+            except (RedisError, json.JSONDecodeError) as exc:
+                if require_redis:
+                    raise CoordinationUnavailableError("Redis stream metadata is unavailable") from exc
+        if self.redis_url and require_redis:
+            raise CoordinationUnavailableError("Redis stream metadata is unavailable")
         return await self._memory.get_stream_meta(meta_key)

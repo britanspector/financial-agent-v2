@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import statistics
 import sys
-import tempfile
 import time
 from collections import deque
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_ROOT))
+
+from scripts._benchmark_temp import benchmark_directory
 
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import MemorySaver
@@ -26,6 +29,9 @@ from app.db.session import get_session
 from app.main import app
 from app.services.approval_worker import ApprovalResumeWorker
 from app.services.knowledge import Evidence, SearchResponse
+
+ADVISOR_PASSWORD = secrets.token_urlsafe(12)
+COMPLIANCE_PASSWORD = secrets.token_urlsafe(12)
 
 
 class SimulatedLLM:
@@ -80,43 +86,47 @@ def _plan_risk_ticket() -> dict:
 
 
 async def run_benchmark() -> None:
-    tmp_db = Path(tempfile.gettempdir()) / f"finagent_bench_{os.getpid()}_{int(time.time())}.db"
+    with benchmark_directory() as temp_dir:
+        await _run_benchmark(temp_dir / "benchmark.db")
+
+
+async def _run_benchmark(tmp_db: Path) -> None:
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_db}", connect_args={"timeout": 30})
     factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    async with engine.begin() as conn:
-        await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
-        await conn.run_sync(Base.metadata.create_all)
-    async with factory() as session:
-        session.add_all([
-            AppUser(username="advisor1", password_hash=hash_password("Advisor123!"), role="advisor", allowed_client_ids=["syn-user-0001"]),
-            AppUser(username="compliance1", password_hash=hash_password("Compliance123!"), role="compliance", allowed_client_ids=[]),
-            AppUser(username="compliance2", password_hash=hash_password("Compliance123!"), role="compliance", allowed_client_ids=[]),
-            FIN_MODELS["users"](user_id="syn-user-0001", name_alias="BenchClient", risk_level="medium"),
-        ])
-        await session.commit()
-
-    coord = CoordinationStore()
-    backend_kind = await coord.startup()
+    coord = CoordinationStore(redis_url=os.getenv("BENCH_REDIS_URL", ""))
     worker = ApprovalResumeWorker()
-    llm = SimulatedLLM(resume_latency_s=0.8)
-    graph = FinancialAgentGraph(llm=llm, knowledge=DummyKnowledge(), checkpointer=MemorySaver())
-
-    app.state.agent_graph = graph
-    app.state.session_factory = factory
-    app.state.coordination = coord
-    app.state.approval_worker = worker
-
-    async def override_session():
-        async with factory() as s:
-            yield s
-
-    app.dependency_overrides[get_session] = override_session
-
     try:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            await conn.run_sync(Base.metadata.create_all)
+        async with factory() as session:
+            session.add_all([
+                AppUser(username="advisor1", password_hash=hash_password(ADVISOR_PASSWORD), role="advisor", allowed_client_ids=["syn-user-0001"]),
+                AppUser(username="compliance1", password_hash=hash_password(COMPLIANCE_PASSWORD), role="compliance", allowed_client_ids=[]),
+                AppUser(username="compliance2", password_hash=hash_password(COMPLIANCE_PASSWORD), role="compliance", allowed_client_ids=[]),
+                FIN_MODELS["users"](user_id="syn-user-0001", name_alias="BenchClient", risk_level="medium"),
+            ])
+            await session.commit()
+
+        backend_kind = await coord.startup()
+        llm = SimulatedLLM(resume_latency_s=0.8)
+        graph = FinancialAgentGraph(llm=llm, knowledge=DummyKnowledge(), checkpointer=MemorySaver())
+
+        app.state.agent_graph = graph
+        app.state.session_factory = factory
+        app.state.coordination = coord
+        app.state.approval_worker = worker
+
+        async def override_session():
+            async with factory() as s:
+                yield s
+
+        app.dependency_overrides[get_session] = override_session
+
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://bench") as client:
-            advisor = {"Authorization": f"Bearer {(await client.post('/api/auth/login', json={'username': 'advisor1', 'password': 'Advisor123!'})).json()['access_token']}"}
-            c1 = {"Authorization": f"Bearer {(await client.post('/api/auth/login', json={'username': 'compliance1', 'password': 'Compliance123!'})).json()['access_token']}"}
-            c2 = {"Authorization": f"Bearer {(await client.post('/api/auth/login', json={'username': 'compliance2', 'password': 'Compliance123!'})).json()['access_token']}"}
+            advisor = {"Authorization": f"Bearer {(await client.post('/api/auth/login', json={'username': 'advisor1', 'password': ADVISOR_PASSWORD})).json()['access_token']}"}
+            c1 = {"Authorization": f"Bearer {(await client.post('/api/auth/login', json={'username': 'compliance1', 'password': COMPLIANCE_PASSWORD})).json()['access_token']}"}
+            c2 = {"Authorization": f"Bearer {(await client.post('/api/auth/login', json={'username': 'compliance2', 'password': COMPLIANCE_PASSWORD})).json()['access_token']}"}
 
             async def create_approval() -> int:
                 llm.responses.extend([_plan_risk_ticket(), {"decision": "SUFFICIENT", "reason": "ok", "missing_evidence": []}])
@@ -190,10 +200,6 @@ async def run_benchmark() -> None:
         await coord.shutdown()
         app.dependency_overrides.clear()
         await engine.dispose()
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(f"{tmp_db}{suffix}")
-            if p.exists():
-                p.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

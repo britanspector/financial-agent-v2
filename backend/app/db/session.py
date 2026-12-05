@@ -11,3 +11,8 @@ AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=As
 async def get_session() -> AsyncIterator[AsyncSession]:
     async with AsyncSessionLocal() as session:
         yield session
+
+
+def session_factory_from(session: AsyncSession) -> async_sessionmaker[AsyncSession]:
+    """Use the request's engine, including engines supplied by dependency overrides."""
+    return async_sessionmaker(session.bind, expire_on_commit=False) if session.bind is not None else AsyncSessionLocal

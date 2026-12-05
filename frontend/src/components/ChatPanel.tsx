@@ -122,7 +122,7 @@ export function ChatPanel({ isDeveloperMode, onNavigate, onApprovalChanged }: {
                   <AgentTimeline nodes={liveNodes} isDeveloperMode={isDeveloperMode} />
                   {streamingAnswer && (
                     <div className="rounded-2xl border border-slate-200 px-5 py-4 shadow-sm">
-                      <MessageContent content={streamingAnswer} />
+                      <MessageContent content={streamingAnswer} streaming />
                     </div>
                   )}
                 </div>

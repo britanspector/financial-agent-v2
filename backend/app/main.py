@@ -36,7 +36,7 @@ async def lifespan(application: FastAPI):
         coordination=coordination,
         session_factory=AsyncSessionLocal,
     )
-    await eval_worker.recover_interrupted(AsyncSessionLocal)
+    await eval_worker.recover_interrupted(AsyncSessionLocal, coordination)
     try:
         yield
     finally:

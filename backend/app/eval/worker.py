@@ -7,12 +7,12 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.graph import FinancialAgentGraph
 from app.agent.llm import LLMClient, QwenLLMClient
-from app.core.redis_client import CoordinationStore
+from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import EvalCaseResult, EvalRun
 from app.eval.metrics import compute_metrics
 from app.eval.runner import _apply_metrics, evaluate_single_case
@@ -20,6 +20,14 @@ from app.eval.runner import _apply_metrics, evaluate_single_case
 
 def eval_event_channel(run_id: int) -> str:
     return f"eval:events:{run_id}"
+
+
+def eval_cancel_key(run_id: int) -> str:
+    return f"eval:cancel:{run_id}"
+
+
+def _lease_key(run_id: int) -> str:
+    return f"eval:lease:{run_id}"
 
 
 class _AsyncRateLimiter:
@@ -155,21 +163,35 @@ class EvalRunWorker:
         self._tasks.clear()
         self._cancel_events.clear()
 
-    async def recover_interrupted(self, session_factory: async_sessionmaker[AsyncSession]) -> list[int]:
-        """Mark any runs left in queued/running after an abrupt restart as failed so UI never spins forever."""
-        recovered: list[int] = []
+    async def recover_interrupted(
+        self, session_factory: async_sessionmaker[AsyncSession], coordination: CoordinationStore,
+    ) -> list[int]:
+        """Mark abandoned runs failed so they can be rerun with their saved results."""
         async with session_factory() as session:
-            rows = list((await session.execute(
-                select(EvalRun).where(EvalRun.status.in_(("queued", "running")))
-            )).scalars())
-            now = datetime.now(timezone.utc)
-            for row in rows:
-                row.status = "failed"
-                row.error_message = "服务端重启导致评测任务中断，已保留已完成用例，可使用「仅补跑失败用例」继续。"
-                row.finished_at = now
-                recovered.append(row.id)
-            if recovered:
-                await session.commit()
+            run_ids = list(await session.scalars(
+                select(EvalRun.id).where(EvalRun.status.in_(("queued", "running")))
+            ))
+        recovered = []
+        for run_id in run_ids:
+            try:
+                async with coordination.distributed_lock(_lease_key(run_id)) as token:
+                    if token is None:
+                        continue
+                    async with session_factory() as session:
+                        result = await session.execute(
+                            update(EvalRun)
+                            .where(EvalRun.id == run_id, EvalRun.status.in_(("queued", "running")))
+                            .values(
+                                status="failed",
+                                error_message="服务端重启导致评测任务中断，已保留已完成用例，可使用「仅补跑失败用例」继续。",
+                                finished_at=datetime.now(timezone.utc),
+                            )
+                        )
+                        await session.commit()
+                        if result.rowcount:
+                            recovered.append(run_id)
+            except CoordinationUnavailableError:
+                break
         return recovered
 
     async def execute_run(
@@ -189,6 +211,31 @@ class EvalRunWorker:
         rate_per_sec: float | None = None,
     ) -> dict[str, Any]:
         """Execute cases with bounded Semaphore concurrency, per-case commit, and incremental SSE updates."""
+        async with coordination.worker_lease(_lease_key(run_id)) as token:
+            if token is None:
+                return {"run_id": run_id, "status": "leased"}
+            return await self._execute_cases(
+                run_id, cases, version_tag=version_tag, mode=mode, concurrency=concurrency,
+                actor_user_id=actor_user_id, session_factory=session_factory, coordination=coordination,
+                graph=graph, llm=llm, cancel_event=cancel_event, rate_per_sec=rate_per_sec,
+            )
+
+    async def _execute_cases(
+        self,
+        run_id: int,
+        cases: list[dict[str, Any]],
+        *,
+        version_tag: str,
+        mode: str,
+        concurrency: int,
+        actor_user_id: int | None,
+        session_factory: async_sessionmaker[AsyncSession],
+        coordination: CoordinationStore,
+        graph: FinancialAgentGraph | None,
+        llm: LLMClient | None,
+        cancel_event: asyncio.Event | None,
+        rate_per_sec: float | None,
+    ) -> dict[str, Any]:
         effective_concurrency = max(1, min(8, concurrency))
         semaphore = asyncio.Semaphore(effective_concurrency)
         write_lock = asyncio.Lock()
@@ -204,32 +251,45 @@ class EvalRunWorker:
             live_graph = live_graph or FinancialAgentGraph()
             judge_llm = judge_llm or getattr(live_graph, "llm", None) or QwenLLMClient()
 
+        async def cancel_requested() -> bool:
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            return bool(await coordination.get_stream_meta(eval_cancel_key(run_id)))
+
         async with session_factory() as session:
-            run = await session.get(EvalRun, run_id)
-            if run is None:
-                return {"run_id": run_id, "status": "not_found"}
-            if run.status == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            if await cancel_requested():
                 return {"run_id": run_id, "status": "cancelled"}
-            run.status = "running"
-            run.started_at = datetime.now(timezone.utc)
-            run.error_message = None
+            claim = await session.execute(
+                update(EvalRun)
+                .where(EvalRun.id == run_id, EvalRun.status.in_(("queued", "running")))
+                .values(status="running", started_at=datetime.now(timezone.utc), error_message=None)
+            )
+            if not claim.rowcount:
+                row = await session.get(EvalRun, run_id)
+                return {"run_id": run_id, "status": row.status if row else "not_found"}
             await session.commit()
-            await session.refresh(run)
+            run = await session.get(EvalRun, run_id)
+            assert run is not None
             await coordination.publish_event(
                 eval_event_channel(run_id),
-                _run_progress_payload(run, event="running"),
+                _run_progress_payload(run, event="running" if run.status == "running" else run.status),
             )
 
+        async def can_start() -> bool:
+            if await cancel_requested():
+                return False
+            async with session_factory() as status_session:
+                status = await status_session.scalar(select(EvalRun.status).where(EvalRun.id == run_id))
+            return status == "running"
+
         async def _run_one(case: dict[str, Any]) -> None:
-            if cancel_event is not None and cancel_event.is_set():
-                return
             async with semaphore:
-                if cancel_event is not None and cancel_event.is_set():
+                if not await can_start():
                     return
                 if limiter is not None:
                     await limiter.acquire()
-                if cancel_event is not None and cancel_event.is_set():
-                    return
+                    if not await can_start():
+                        return
 
                 case_row: EvalCaseResult
                 try:
@@ -255,7 +315,7 @@ class EvalRunWorker:
                         agent_answer="",
                         expected_route=case["expected_route"],
                         actual_route="error",
-                        layers_json={"CTX": "0", "OOSR": "N/A", "OOC": "N/A", "TCC": "N/A", "CNT": "N/A", "RED": "1"},
+                        layers_json={"CTX": "0", "OOSR": "N/A", "OOC": "N/A", "TCC": "N/A", "CNT": "N/A", "RED": "N/A"},
                         overall_pass=False,
                         short_circuit_layer="CTX",
                         red_triggered=False,
@@ -284,7 +344,6 @@ class EvalRunWorker:
                         parent = await persist_session.get(EvalRun, run_id)
                         if parent is not None:
                             _apply_metrics(parent, compute_metrics(all_rows))
-                            parent.total_cases = max(parent.total_cases, len(all_rows))
                             parent.completed_cases = len(all_rows)
                             parent.failed_cases = sum(1 for item in all_rows if item.overall_pass is False)
                             await persist_session.commit()
@@ -295,25 +354,24 @@ class EvalRunWorker:
                                 _run_progress_payload(parent, event="case_completed", case_row=case_row),
                             )
 
+        error_message = None
         try:
-            await asyncio.gather(*(_run_one(case) for case in cases))
+            async with asyncio.TaskGroup() as group:
+                for case in cases:
+                    group.create_task(_run_one(case))
         except Exception as exc:
-            async with session_factory() as session:
-                run = await session.get(EvalRun, run_id)
-                if run is not None:
-                    run.status = "failed"
-                    run.error_message = f"{type(exc).__name__}: {exc}"[:1000]
-                    run.finished_at = datetime.now(timezone.utc)
-                    await session.commit()
-                    await session.refresh(run)
-                    await coordination.publish_event(
-                        eval_event_channel(run_id),
-                        _run_progress_payload(run, event="failed"),
-                    )
-            return {"run_id": run_id, "status": "failed", "error": str(exc)}
+            error_message = f"{type(exc).__name__}: {exc}"[:1000]
 
-        cancelled = cancel_event is not None and cancel_event.is_set()
+        cancelled = await cancel_requested()
+        final_status = "cancelled" if cancelled else "failed" if error_message else "completed"
         async with session_factory() as session:
+            # Compete with the cancel endpoint atomically. A committed cancellation wins
+            # against any stale running snapshot.
+            await session.execute(
+                update(EvalRun)
+                .where(EvalRun.id == run_id, EvalRun.status == "running")
+                .values(status=final_status, error_message=error_message, finished_at=datetime.now(timezone.utc))
+            )
             run = await session.get(EvalRun, run_id)
             if run is None:
                 return {"run_id": run_id, "status": "not_found"}
@@ -324,19 +382,11 @@ class EvalRunWorker:
                 _apply_metrics(run, compute_metrics(all_rows))
             run.completed_cases = len(all_rows)
             run.failed_cases = sum(1 for item in all_rows if item.overall_pass is False)
-            if cancelled or run.status == "cancelled":
-                run.status = "cancelled"
-                final_event = "cancelled"
-            else:
-                run.total_cases = len(all_rows)
-                run.status = "completed"
-                final_event = "completed"
-            run.finished_at = datetime.now(timezone.utc)
             await session.commit()
             await session.refresh(run)
             await coordination.publish_event(
                 eval_event_channel(run_id),
-                _run_progress_payload(run, event=final_event),
+                _run_progress_payload(run, event=run.status),
             )
             return {
                 "run_id": run.id,

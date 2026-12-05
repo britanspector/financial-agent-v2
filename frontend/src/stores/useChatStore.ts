@@ -89,6 +89,7 @@ const initialState = {
 async function fetchMessages(id: number) { return apiFetch<ChatMessage[]>(`/api/sessions/${id}/messages`); }
 
 function createStreamProcessor(
+  controller: AbortController,
   get: () => ChatState,
   set: (partial: Partial<ChatState> | ((state: ChatState) => Partial<ChatState>)) => void,
 ) {
@@ -97,10 +98,11 @@ function createStreamProcessor(
   let lastEventId = 0;
   let receivedTerminal = false;
   const batcher = createFrameTokenBatcher((chunk) => {
-    set((state) => ({ streamingAnswer: state.streamingAnswer + chunk }));
+    if (get().abortController === controller) set((state) => ({ streamingAnswer: state.streamingAnswer + chunk }));
   });
 
   const handleEvent = async (event: ChatStreamEvent, eventId?: number) => {
+    if (get().abortController !== controller || controller.signal.aborted) return;
     if (eventId !== undefined && eventId > lastEventId) lastEventId = eventId;
     if (event.type === "session_info") {
       set({ activeSessionId: event.session_id, ...(event.run_id ? { activeRunId: event.run_id } : {}) });
@@ -123,6 +125,7 @@ function createStreamProcessor(
     } else if (event.type === "evidence") {
       evidence = event.evidence;
     } else if (event.type === "approval_required") {
+      receivedTerminal = true;
       batcher.flushNow();
       const { type: _type, message_id, ...payload } = event;
       pendingApproval = payload;
@@ -202,20 +205,56 @@ function createStreamProcessor(
   };
 }
 
+async function streamWithReconnect(
+  initial: () => Promise<void>,
+  processor: ReturnType<typeof createStreamProcessor>,
+  controller: AbortController,
+  get: () => ChatState,
+  reconnecting: () => void,
+) {
+  try {
+    await initial();
+  } catch (error) {
+    let lastError = error;
+    const runId = get().activeRunId;
+    if (!runId || processor.isTerminal()) throw error;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (get().abortController !== controller || controller.signal.aborted) return;
+      reconnecting();
+      await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+      if (get().abortController !== controller || controller.signal.aborted) return;
+      try {
+        await resumeChatStream(runId, processor.getLastEventId(), processor.handleEvent, controller.signal);
+        return;
+      } catch (retryError) {
+        if (processor.isTerminal()) throw retryError;
+        lastError = retryError;
+      }
+    }
+    throw lastError;
+  }
+}
+
+const streamReset = {
+  isStreaming: false,
+  isReconnecting: false,
+  activeRunId: null,
+  streamingAnswer: "",
+  abortController: null,
+};
+
 export const useChatStore = create<ChatState>((set, get) => ({
   ...initialState,
   loadSessions: async () => set({ sessions: await apiFetch<Session[]>("/api/sessions") }),
   createSession: async () => {
     get().abortController?.abort();
+    set(streamReset);
     const session = await apiFetch<Session>("/api/sessions", { method: "POST", body: JSON.stringify({ title: "新建会话" }) });
     set((state) => ({
       sessions: [session, ...state.sessions],
       activeSessionId: session.id,
       messages: [],
-      isStreaming: false,
-      isReconnecting: false,
-      activeRunId: null,
-      streamingAnswer: "",
+      ...streamReset,
       liveNodes: [],
       selectedMessageId: null,
       activeEvidenceId: null,
@@ -228,10 +267,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({
       activeSessionId: id,
       messages: [],
-      isStreaming: false,
-      isReconnecting: false,
-      activeRunId: null,
-      streamingAnswer: "",
+      ...streamReset,
       liveNodes: [],
       selectedMessageId: null,
       activeEvidenceId: null,
@@ -242,7 +278,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         fetchMessages(id),
         getActiveChatRun(id).catch(() => ({ active: false, run: null })),
       ]);
-      if (get().activeSessionId !== id) return;
+      if (get().activeSessionId !== id || get().abortController !== null) return;
       set({ messages });
       if (activeInfo.active && activeInfo.run?.run_id) {
         void get().resumeActiveRun(activeInfo.run.run_id, id);
@@ -258,30 +294,34 @@ export const useChatStore = create<ChatState>((set, get) => ({
   deleteSession: async (id) => {
     await apiFetch<{ deleted: boolean }>(`/api/sessions/${id}`, { method: "DELETE" });
     const wasActive = get().activeSessionId === id;
-    set((state) => ({ sessions: state.sessions.filter((item) => item.id !== id), ...(wasActive ? { activeSessionId: null, messages: [], selectedMessageId: null } : {}) }));
+    if (wasActive) get().abortController?.abort();
+    set((state) => ({ sessions: state.sessions.filter((item) => item.id !== id), ...(wasActive ? { ...streamReset, activeSessionId: null, messages: [], selectedMessageId: null } : {}) }));
   },
   setRetrievalMode: (retrievalMode) => set({ retrievalMode }),
   setDrawer: (drawerOpen, drawerTab) => set({ drawerOpen, ...(drawerTab ? { drawerTab } : {}) }),
   inspectMessage: (selectedMessageId, drawerTab = "evidence", activeEvidenceId = null) => set({ selectedMessageId, drawerTab, activeEvidenceId, drawerOpen: true }),
 
   resumeActiveRun: async (runId, sessionId) => {
-    if (get().isStreaming) return;
+    if (get().isStreaming || get().activeSessionId !== sessionId) return;
     const controller = new AbortController();
-    const processor = createStreamProcessor(get, set);
+    const processor = createStreamProcessor(controller, get, set);
     set({ isStreaming: true, isReconnecting: true, activeRunId: runId, streamingAnswer: "", liveNodes: [], abortController: controller, error: null });
     try {
-      await resumeChatStream(runId, 0, processor.handleEvent, controller.signal);
+      await streamWithReconnect(
+        () => resumeChatStream(runId, 0, processor.handleEvent, controller.signal),
+        processor, controller, get, () => set({ isReconnecting: true }),
+      );
+      if (get().abortController !== controller || controller.signal.aborted) return;
       processor.flushNow();
-      if (get().activeSessionId === sessionId) {
-        await get().refreshActiveSession();
-      }
+      const messages = await fetchMessages(sessionId);
+      if (get().abortController === controller) set({ messages });
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === "AbortError")) {
-        set({ error: error instanceof Error ? error.message : "恢复流式对话失败" });
+      if (get().abortController === controller && !controller.signal.aborted) {
+        set({ error: error instanceof Error ? error.message : "????????" });
       }
     } finally {
       processor.flushNow();
-      set({ isStreaming: false, isReconnecting: false, activeRunId: null, streamingAnswer: "", abortController: null });
+      if (get().abortController === controller) set(streamReset);
     }
   },
 
@@ -291,7 +331,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const controller = new AbortController();
     const submittedSessionId = get().activeSessionId;
     const userMessage: ChatMessage = { id: -Date.now(), role: "user", content: message, metadata_json: {}, created_at: new Date().toISOString() };
-    const processor = createStreamProcessor(get, set);
+    const processor = createStreamProcessor(controller, get, set);
     set((state) => ({
       messages: [...state.messages, userMessage],
       isStreaming: true,
@@ -304,36 +344,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }));
 
     try {
-      try {
-        await streamChat({ session_id: submittedSessionId, message, retrieval_mode: get().retrievalMode }, processor.handleEvent, controller.signal);
-      } catch (firstErr) {
-        if (firstErr instanceof DOMException && firstErr.name === "AbortError") throw firstErr;
-        const runId = get().activeRunId;
-        if (!runId || processor.isTerminal()) throw firstErr;
-
-        // Transient network drop: automatically reconnect via Last-Event-ID up to 2 times.
-        let recovered = false;
-        let lastErr: unknown = firstErr;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          set({ isReconnecting: true });
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
-          if (controller.signal.aborted) break;
-          try {
-            await resumeChatStream(runId, processor.getLastEventId(), processor.handleEvent, controller.signal);
-            recovered = true;
-            break;
-          } catch (retryErr) {
-            lastErr = retryErr;
-            if (retryErr instanceof DOMException && retryErr.name === "AbortError") throw retryErr;
-          }
-        }
-        if (!recovered) throw lastErr;
-      }
+      await streamWithReconnect(
+        () => streamChat({ session_id: submittedSessionId, message, retrieval_mode: get().retrievalMode }, processor.handleEvent, controller.signal),
+        processor, controller, get, () => set({ isReconnecting: true }),
+      );
+      if (get().abortController !== controller) return;
+      if (controller.signal.aborted) throw controller.signal.reason;
       processor.flushNow();
-      await get().loadSessions();
+      const sessions = await apiFetch<Session[]>("/api/sessions");
+      if (get().abortController === controller) set({ sessions });
     } catch (error) {
+      if (get().abortController !== controller) return;
       processor.flushNow();
-      if (error instanceof DOMException && error.name === "AbortError") {
+      if (controller.signal.aborted) {
         // Preserve already-rendered partial text locally if user aborted before backend stop finished.
         const partial = get().streamingAnswer.trim();
         if (partial && !processor.isTerminal()) {
@@ -355,21 +378,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     } finally {
       processor.flushNow();
-      set({ isStreaming: false, isReconnecting: false, activeRunId: null, streamingAnswer: "", abortController: null });
+      if (get().abortController === controller) set(streamReset);
     }
   },
 
   stopStreaming: async () => {
-    const runId = get().activeRunId;
-    if (runId) {
+    const { activeRunId, abortController } = get();
+    if (activeRunId) {
       try {
-        await stopChatStream(runId);
-        return;
+        const result = await stopChatStream(activeRunId);
+        // An accepted stop, a final commit in progress, and terminal runs all
+        // leave the stream open to deliver the persisted assistant message.
+        if (result.stopped || (result.found && ["running", "completed", "pending_approval", "stopped_by_user", "error"].includes(result.status))) return;
       } catch {
         // Fall back to client-side abort if stop endpoint is unreachable.
       }
     }
-    get().abortController?.abort();
+    if (get().abortController === abortController) abortController?.abort();
   },
   reset: () => { get().abortController?.abort(); set({ ...initialState }); },
 }));

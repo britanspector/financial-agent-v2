@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import os
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.redis_client import CoordinationStore
@@ -18,6 +21,9 @@ from app.db.models import AppUser, Base, EvalCaseResult, EvalRun
 from app.db.session import get_session
 from app.eval.worker import EvalRunWorker
 from app.main import app
+
+COMPLIANCE_PASSWORD = secrets.token_urlsafe(12)
+ADMIN_PASSWORD = secrets.token_urlsafe(12)
 
 
 async def _login(client: AsyncClient, username: str, password: str) -> dict[str, str]:
@@ -36,8 +42,8 @@ async def s2_env():
         await conn.run_sync(Base.metadata.create_all)
     async with factory() as session:
         session.add_all([
-            AppUser(username="admin1", password_hash=hash_password("Admin123!"), role="admin", allowed_client_ids=[]),
-            AppUser(username="compliance1", password_hash=hash_password("Compliance123!"), role="compliance", allowed_client_ids=[]),
+            AppUser(username="admin1", password_hash=hash_password(ADMIN_PASSWORD), role="admin", allowed_client_ids=[]),
+            AppUser(username="compliance1", password_hash=hash_password(COMPLIANCE_PASSWORD), role="compliance", allowed_client_ids=[]),
         ])
         await session.commit()
 
@@ -55,7 +61,7 @@ async def s2_env():
     app.dependency_overrides[get_session] = override_session
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            admin = await _login(client, "admin1", "Admin123!")
+            admin = await _login(client, "admin1", ADMIN_PASSWORD)
             yield client, admin, eval_worker, factory
     finally:
         await eval_worker.shutdown()
@@ -119,6 +125,7 @@ async def test_async_eval_bounded_concurrency_and_fault_isolation(s2_env, monkey
     assert 1 < max_active <= 3  # Semaphore strictly enforced <= 3 while actually running in parallel!
     err_case = next(c for c in detail["cases"] if c["case_id"] == "M5-SM-002")
     assert err_case["overall_pass"] is False
+    assert err_case["layers_json"]["RED"] == "N/A"
     assert "Simulated single-case network failure" in err_case["judge_reason"]
 
     # SSE endpoint immediately serves terminal snapshot for completed runs.
@@ -198,8 +205,16 @@ async def test_eval_cancel_stops_remaining_cases_and_preserves_completed(s2_env,
 
     real_eval = worker_mod.evaluate_single_case
 
+    second_case_started = asyncio.Event()
+    release_case = asyncio.Event()
+    started = 0
+
     async def slow_eval(session, **kwargs):
-        await asyncio.sleep(0.08)
+        nonlocal started
+        started += 1
+        if started == 2:
+            second_case_started.set()
+            await release_case.wait()
         return await real_eval(session, **kwargs)
 
     monkeypatch.setattr(worker_mod, "evaluate_single_case", slow_eval)
@@ -209,13 +224,102 @@ async def test_eval_cancel_stops_remaining_cases_and_preserves_completed(s2_env,
         headers=admin,
         json={"name": "Cancel Test", "version_tag": "v2-full-agent", "mode": "offline_replay", "limit": 10, "concurrency": 1, "async_execution": True},
     )).json()
-    await asyncio.sleep(0.15)  # let 1-2 cases finish
-    cancelled = await client.post(f"/api/evals/runs/{created['id']}/cancel", headers=admin)
+    await asyncio.wait_for(second_case_started.wait(), timeout=3)
+    assert await EvalRunWorker().recover_interrupted(_factory, app.state.coordination) == []
+    # The HTTP cancellation can land in a process without this worker's local event.
+    with monkeypatch.context() as remote:
+        remote.setitem(app.state._state, "eval_worker", EvalRunWorker())
+        cancelled = await client.post(f"/api/evals/runs/{created['id']}/cancel", headers=admin)
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
+    release_case.set()
 
     await eval_worker.wait_for(created["id"], timeout=10.0)
     detail = (await client.get(f"/api/evals/runs/{created['id']}", headers=admin)).json()
     assert detail["status"] == "cancelled"
-    assert 1 <= detail["completed_cases"] < 10
+    assert detail["total_cases"] == 10
+    assert detail["completed_cases"] == started == 2
     assert len(detail["cases"]) == detail["completed_cases"]
+
+
+@pytest.mark.asyncio
+async def test_sync_rerun_retries_failed_and_unstarted_cases(s2_env, monkeypatch):
+    client, admin, _, factory = s2_env
+    from app.eval import worker as worker_mod
+
+    response = await client.post("/api/evals/runs", headers=admin, json={
+        "name": "Partial run", "version_tag": "v2-full-agent", "mode": "offline_replay", "limit": 3,
+    })
+    parent_id = response.json()["id"]
+    async with factory() as session:
+        run = await session.get(EvalRun, parent_id)
+        rows = list(await session.scalars(select(EvalCaseResult).where(EvalCaseResult.run_id == parent_id)))
+        failed_id, missing_id = rows[0].case_id, rows[1].case_id
+        run.status = "cancelled"
+        run.completed_cases = 2
+        rows[0].overall_pass = False
+        await session.delete(rows[1])
+        await session.commit()
+        passed_result_id = rows[2].id
+
+    attributed = await client.patch(
+        f"/api/evals/cases/{passed_result_id}/attribution", headers=admin, json={"human_overall_pass": True},
+    )
+    assert attributed.status_code == 200
+    assert attributed.json()["run"]["total_cases"] == 3
+
+    real_eval = worker_mod.evaluate_single_case
+    attempted = []
+
+    async def evaluate(session, **kwargs):
+        case_id = kwargs["case"]["case_id"]
+        attempted.append(case_id)
+        if case_id == missing_id:
+            raise RuntimeError("Simulated provider failure")
+        return await real_eval(session, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "evaluate_single_case", evaluate)
+    response = await client.post(
+        f"/api/evals/runs/{parent_id}/rerun-failed", headers=admin, json={"async_execution": False},
+    )
+    assert response.status_code == 200
+    child = response.json()
+    assert child["status"] == "completed"
+    assert child["total_cases"] == child["completed_cases"] == 3
+    assert attempted == [failed_id, missing_id]
+    assert next(case for case in child["cases"] if case["case_id"] == missing_id)["layers_json"]["RED"] == "N/A"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish", [False, True])
+async def test_eval_events_snapshot_is_taken_after_subscription(s2_env, monkeypatch, publish):
+    client, admin, _, factory = s2_env
+    async with factory() as session:
+        run = EvalRun(
+            name="Subscription race", version_tag="v2-full-agent", mode="offline_replay",
+            rubric_version="v1", rubric_sha256="", status="running",
+        )
+        session.add(run)
+        await session.commit()
+        run_id = run.id
+
+    coordination = app.state.coordination
+    subscribe = coordination.subscribe_events
+
+    @asynccontextmanager
+    async def complete_after_subscribe(channel):
+        async with subscribe(channel) as events:
+            async with factory() as session:
+                run = await session.get(EvalRun, run_id)
+                run.status = "completed"
+                await session.commit()
+            if publish:
+                await coordination.publish_event(channel, {"event": "completed", "status": "completed"})
+            yield events
+
+    monkeypatch.setattr(coordination, "subscribe_events", complete_after_subscribe)
+    response = await asyncio.wait_for(client.get(f"/api/evals/runs/{run_id}/events", headers=admin), timeout=2)
+    assert response.status_code == 200
+    assert '"event": "snapshot"' in response.text
+    assert '"status": "completed"' in response.text
+    assert '"status": "running"' not in response.text

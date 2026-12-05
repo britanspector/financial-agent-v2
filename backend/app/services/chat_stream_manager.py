@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -11,12 +12,16 @@ from uuid import uuid4
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.graph import FinancialAgentGraph
-from app.core.redis_client import CoordinationStore
+from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import AppUser, ChatMessage
+
+from app.services.sse import with_heartbeats
 
 MemoryScheduler = Callable[[int, int, str, str], None]
 
 STREAM_TTL_SECONDS = 600
+SSE_HEARTBEAT_SECONDS = 15.0
+STOP_POLL_SECONDS = 1.0
 
 
 def _stream_key(run_id: str) -> str:
@@ -31,6 +36,10 @@ def _meta_key(run_id: str) -> str:
     return f"chat:stream:meta:{run_id}"
 
 
+def _stop_key(run_id: str) -> str:
+    return f"chat:stream:stop:{run_id}"
+
+
 def _session_active_key(session_id: int) -> str:
     return f"chat:stream:active:{session_id}"
 
@@ -42,6 +51,7 @@ class _RunHandle:
     user_id: int
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+    finalizing: bool = False
     partial_tokens: list[str] = field(default_factory=list)
     live_trace: list[dict[str, Any]] = field(default_factory=list)
 
@@ -67,7 +77,6 @@ class ChatStreamManager:
     ) -> str:
         run_id = uuid4().hex[:16]
         handle = _RunHandle(run_id=run_id, session_id=session_id, user_id=user.id)
-        self._handles[run_id] = handle
 
         meta = {
             "run_id": run_id,
@@ -75,8 +84,6 @@ class ChatStreamManager:
             "user_id": user.id,
             "status": "running",
         }
-        await coordination.set_stream_meta(_meta_key(run_id), meta, ttl_seconds=STREAM_TTL_SECONDS)
-        await coordination.set_stream_meta(_session_active_key(session_id), meta, ttl_seconds=STREAM_TTL_SECONDS)
 
         async def _emit(event: str, data: dict[str, Any]) -> int:
             event_id = await coordination.append_stream_event(
@@ -91,8 +98,29 @@ class ChatStreamManager:
             return event_id
 
         await _emit("session_info", {"session_id": session_id, "run_id": run_id})
+        await coordination.set_stream_meta(_meta_key(run_id), meta, ttl_seconds=STREAM_TTL_SECONDS, require_redis=True)
+        await coordination.set_stream_meta(_session_active_key(session_id), meta, ttl_seconds=STREAM_TTL_SECONDS, require_redis=True)
 
         async def _execute() -> None:
+            owner = asyncio.current_task()
+            assert owner is not None
+
+            async def watch_for_stop() -> None:
+                async with coordination.subscribe_events(_stop_key(run_id)) as stream:
+                    async with aclosing(with_heartbeats(stream, STOP_POLL_SECONDS)) as events:
+                        async for _ in events:
+                            if handle.finalizing:
+                                return
+                            try:
+                                stopped = await coordination.get_stream_meta(_stop_key(run_id), require_redis=True)
+                            except CoordinationUnavailableError:
+                                continue
+                            if stopped and not handle.finalizing:
+                                handle.stop_event.set()
+                                owner.cancel()
+                                return
+
+            watcher = asyncio.create_task(watch_for_stop())
             async def token_callback(delta: str) -> None:
                 if handle.stop_event.is_set():
                     raise asyncio.CancelledError()
@@ -107,7 +135,10 @@ class ChatStreamManager:
                 await _emit(event, {"node": node, **data})
 
             final_status = "completed"
+            final_persisted = False
             try:
+                if handle.stop_event.is_set() or await coordination.get_stream_meta(_stop_key(run_id), require_redis=True):
+                    raise asyncio.CancelledError()
                 async with session_factory() as run_session:
                     state = await graph.run(
                         message,
@@ -119,7 +150,16 @@ class ChatStreamManager:
                         token_callback=token_callback,
                         event_callback=event_callback,
                     )
-                    assistant = await _save_assistant_message(run_session, session_id, state)
+                    remote_stop = await coordination.get_stream_meta(_stop_key(run_id), require_redis=True)
+                    if remote_stop or handle.stop_event.is_set():
+                        raise asyncio.CancelledError()
+                    handle.finalizing = True
+                    persist = asyncio.create_task(_save_assistant_message(run_session, session_id, state))
+                    try:
+                        assistant = await asyncio.shield(persist)
+                    except asyncio.CancelledError:
+                        assistant = await persist
+                    final_persisted = True
                     if state.get("interrupted"):
                         final_status = "pending_approval"
                         interrupt_payload = state.get("interrupt_payload", {})
@@ -161,6 +201,8 @@ class ChatStreamManager:
                             "status": "completed",
                         })
             except asyncio.CancelledError:
+                if final_persisted:
+                    return
                 final_status = "stopped_by_user"
                 partial_text = "".join(handle.partial_tokens).strip()
                 saved_id: int | None = None
@@ -206,20 +248,29 @@ class ChatStreamManager:
             except Exception as exc:
                 final_status = "error"
                 msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-                await _emit("error", {"run_id": run_id, "message": msg})
+                try:
+                    await _emit("error", {"run_id": run_id, "message": msg})
+                except CoordinationUnavailableError:
+                    pass
             finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+                self._handles.pop(run_id, None)
                 done_meta = {
                     "run_id": run_id,
                     "session_id": session_id,
                     "user_id": user.id,
                     "status": final_status,
                 }
-                await coordination.set_stream_meta(_meta_key(run_id), done_meta, ttl_seconds=STREAM_TTL_SECONDS)
-                active_meta = await coordination.get_stream_meta(_session_active_key(session_id))
-                if active_meta and active_meta.get("run_id") == run_id:
-                    await coordination.set_stream_meta(_session_active_key(session_id), done_meta, ttl_seconds=60)
-                self._handles.pop(run_id, None)
+                try:
+                    await coordination.set_stream_meta(_meta_key(run_id), done_meta, ttl_seconds=STREAM_TTL_SECONDS, require_redis=True)
+                    active_meta = await coordination.get_stream_meta(_session_active_key(session_id), require_redis=True)
+                    if active_meta and active_meta.get("run_id") == run_id:
+                        await coordination.set_stream_meta(_session_active_key(session_id), done_meta, ttl_seconds=60, require_redis=True)
+                except CoordinationUnavailableError:
+                    pass
 
+        self._handles[run_id] = handle
         handle.task = asyncio.create_task(_execute(), name=f"chat-stream-{run_id}")
         return run_id
 
@@ -230,21 +281,30 @@ class ChatStreamManager:
         user_id: int,
         coordination: CoordinationStore,
     ) -> dict[str, Any]:
-        meta = await coordination.get_stream_meta(_meta_key(run_id))
+        meta = await coordination.get_stream_meta(_meta_key(run_id), require_redis=True)
         if meta is None:
             return {"found": False}
         if int(meta.get("user_id", -1)) != user_id:
             return {"forbidden": True}
         handle = self._handles.get(run_id)
-        if handle is not None and handle.task is not None and not handle.task.done():
-            handle.stop_event.set()
-            handle.task.cancel()
-            await asyncio.gather(handle.task, return_exceptions=True)
-            return {"found": True, "stopped": True, "status": "stopped_by_user"}
-        return {"found": True, "stopped": False, "status": meta.get("status", "completed")}
+        status = meta.get("status", "completed")
+        if status != "running" or (handle is not None and handle.finalizing):
+            return {"found": True, "stopped": False, "status": status}
+
+        # Persist first so a stop is observed even if pub/sub misses a notification.
+        await coordination.set_stream_meta(
+            _stop_key(run_id), {"stopped": True}, ttl_seconds=STREAM_TTL_SECONDS, require_redis=True,
+        )
+        await coordination.publish_event(_stop_key(run_id), {"stopped": True})
+        if handle is not None and handle.task is not None:
+            await asyncio.shield(handle.task)
+            latest = await self.get_run_meta(run_id, coordination=coordination)
+            status = latest["status"] if latest else "stopping"
+            return {"found": True, "stopped": status == "stopped_by_user", "status": status}
+        return {"found": True, "stopped": True, "status": "stopping"}
 
     async def get_run_meta(self, run_id: str, *, coordination: CoordinationStore) -> dict[str, Any] | None:
-        return await coordination.get_stream_meta(_meta_key(run_id))
+        return await coordination.get_stream_meta(_meta_key(run_id), require_redis=True)
 
     async def get_active_session_run(
         self,
@@ -253,7 +313,7 @@ class ChatStreamManager:
         user_id: int,
         coordination: CoordinationStore,
     ) -> dict[str, Any] | None:
-        meta = await coordination.get_stream_meta(_session_active_key(session_id))
+        meta = await coordination.get_stream_meta(_session_active_key(session_id), require_redis=True)
         if meta is None or int(meta.get("user_id", -1)) != user_id:
             return None
         if meta.get("status") != "running":
@@ -284,7 +344,7 @@ class ChatStreamManager:
                     return
 
             # If the run already finished before subscribing, exit cleanly.
-            meta = await coordination.get_stream_meta(_meta_key(run_id))
+            meta = await coordination.get_stream_meta(_meta_key(run_id), require_redis=True)
             if meta is not None and meta.get("status") != "running":
                 tail = await coordination.read_stream_events(_stream_key(run_id), after_id=last_sent)
                 for item in tail:
@@ -296,45 +356,37 @@ class ChatStreamManager:
                 return
 
             # Step 2: Tail live events with strict watermark deduplication.
-            iterator = live_stream.__aiter__()
-            while True:
-                if is_disconnected is not None and await is_disconnected():
-                    return
-                try:
-                    item = await asyncio.wait_for(iterator.__anext__(), timeout=15.0)
-                except asyncio.TimeoutError:
-                    # Catch up from buffer in case a notification was missed.
-                    catchup = await coordination.read_stream_events(_stream_key(run_id), after_id=last_sent)
-                    for missed in catchup:
-                        eid = int(missed["id"])
-                        if eid <= last_sent:
-                            continue
-                        last_sent = eid
-                        yield missed
-                        if missed.get("event") in {"done", "error"}:
-                            return
-                    meta = await coordination.get_stream_meta(_meta_key(run_id))
-                    if meta is not None and meta.get("status") != "running":
+            async with aclosing(with_heartbeats(live_stream, SSE_HEARTBEAT_SECONDS)) as events:
+                async for item in events:
+                    if is_disconnected is not None and await is_disconnected():
                         return
-                    yield {"id": last_sent, "event": "ping", "data": {"run_id": run_id}}
-                    continue
-                except StopAsyncIteration:
-                    return
+                    if item is None:
+                        catchup = await coordination.read_stream_events(_stream_key(run_id), after_id=last_sent)
+                        for missed in catchup:
+                            last_sent = int(missed["id"])
+                            yield missed
+                            if missed.get("event") in {"done", "error"}:
+                                return
+                        meta = await self.get_run_meta(run_id, coordination=coordination)
+                        if meta is not None and meta.get("status") != "running":
+                            return
+                        yield {"id": last_sent, "event": "ping", "data": {"run_id": run_id}}
+                        continue
 
-                eid = int(item.get("id", 0) or 0)
-                if eid <= last_sent:
-                    continue
-                last_sent = eid
-                yield item
-                if item.get("event") in {"done", "error"}:
-                    return
+                    eid = int(item.get("id", 0) or 0)
+                    if eid <= last_sent:
+                        continue
+                    last_sent = eid
+                    yield item
+                    if item.get("event") in {"done", "error"}:
+                        return
 
     async def shutdown(self) -> None:
         tasks = [h.task for h in self._handles.values() if h.task is not None and not h.task.done()]
-        for h in self._handles.values():
-            h.stop_event.set()
-        for task in tasks:
-            task.cancel()
+        for handle in self._handles.values():
+            if not handle.finalizing and handle.task is not None and not handle.task.done():
+                handle.stop_event.set()
+                handle.task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._handles.clear()

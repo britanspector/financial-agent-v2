@@ -201,8 +201,9 @@ async def _live_replay(
 
 
 def _apply_metrics(run: EvalRun, metrics: dict[str, Any]) -> None:
+    run.total_cases = max(run.total_cases or 0, metrics["total_cases"])
     for field in (
-        "total_cases", "evaluable_cases", "overall_pass_rate", "funnel_metrics_json", "root_cause_json",
+        "evaluable_cases", "overall_pass_rate", "funnel_metrics_json", "root_cause_json",
         "domain_metrics_json", "kappa_json", "avg_latency_ms", "total_prompt_tokens", "total_cached_tokens", "cache_hit_rate",
     ):
         setattr(run, field, metrics[field])
@@ -322,6 +323,7 @@ async def run_evaluation(
     rubrics = load_rubrics()
     now = datetime.now(timezone.utc)
     run = EvalRun(
+        metrics_json={"selected_case_ids": [case["case_id"] for case in cases]},
         name=name,
         version_tag=version_tag,
         mode=mode,
