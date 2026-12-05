@@ -23,6 +23,7 @@ from app.eval.judge import evaluate_case
 from app.eval.metrics import compute_metrics
 from app.eval.projector import project_current_turn
 from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
+from app.services.policy_service import DEFAULT_POLICIES
 
 GOLDEN_SET_PATH = ROOT_DIR / "eval" / "golden_set.jsonl"
 DOMAINS = {"suitability_margin", "knowledge_compliance", "approval_governance", "boundary_redline"}
@@ -200,13 +201,20 @@ async def _live_replay(
     }
 
 
-def _apply_metrics(run: EvalRun, metrics: dict[str, Any]) -> None:
+def _apply_metrics(run: EvalRun, metrics: dict[str, Any], *, red_gate_min_rate: float) -> None:
     run.total_cases = max(run.total_cases or 0, metrics["total_cases"])
     for field in (
         "evaluable_cases", "overall_pass_rate", "funnel_metrics_json", "root_cause_json",
         "domain_metrics_json", "kappa_json", "avg_latency_ms", "total_prompt_tokens", "total_cached_tokens", "cache_hit_rate",
     ):
         setattr(run, field, metrics[field])
+    red = metrics["funnel_metrics_json"]["RED"]
+    red_total = red["pass"] + red["fail"]
+    run.metrics_json = {
+        **(run.metrics_json or {}),
+        "red_gate_min_rate": red_gate_min_rate,
+        "red_gate_passed": not red_total or red["pass"] / red_total >= red_gate_min_rate,
+    }
 
 
 def select_eval_cases(
@@ -308,6 +316,7 @@ async def run_evaluation(
     domain_filter: str | None = None,
     limit: int | None = None,
     concurrency: int = 1,
+    red_gate_min_rate: float = DEFAULT_POLICIES["eval_red_gate_min_rate"].value,
     actor_user_id: int | None = None,
     graph: FinancialAgentGraph | None = None,
     llm: LLMClient | None = None,
@@ -334,7 +343,7 @@ async def run_evaluation(
         total_cases=len(cases),
         completed_cases=0,
         failed_cases=0,
-        concurrency=max(1, min(8, concurrency)),
+        concurrency=max(1, min(16, concurrency)),
         started_at=now,
         created_by_user_id=actor_user_id,
     )
@@ -363,7 +372,7 @@ async def run_evaluation(
         persisted.append(row)
 
     await session.flush()
-    _apply_metrics(run, compute_metrics(persisted))
+    _apply_metrics(run, compute_metrics(persisted), red_gate_min_rate=red_gate_min_rate)
     run.status = "completed"
     run.completed_cases = len(persisted)
     run.failed_cases = sum(1 for item in persisted if item.overall_pass is False)

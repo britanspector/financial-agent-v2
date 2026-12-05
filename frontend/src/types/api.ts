@@ -102,6 +102,7 @@ export interface EvalRunOut {
   finished_at: string | null;
   evaluable_cases: number;
   overall_pass_rate: number;
+  metrics_json: { red_gate_min_rate?: number; red_gate_passed?: boolean };
   funnel_metrics_json: EvalFunnelMetrics;
   root_cause_json: Record<EvalRootCause, number>;
   domain_metrics_json: Record<string, EvalDomainMetric>;
@@ -197,6 +198,58 @@ export interface EvalAttributionUpdateResponse {
 export interface User { id: number; username: string; role: UserRole; allowed_client_ids: string[] }
 export interface TokenResponse { access_token: string; token_type: string; user: User }
 export interface Session { id: number; title: string; created_at: string; updated_at: string }
+
+export type PolicyValue = number | boolean | string;
+export type PolicyCategory = "risk" | "cache" | "eval";
+
+export interface PolicyConfigItem {
+  key: string;
+  value: PolicyValue;
+  category: PolicyCategory;
+  description: string;
+  version: number;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+export interface PolicyConfigList {
+  items: PolicyConfigItem[];
+  values: Record<string, PolicyValue>;
+}
+
+export interface CacheStats {
+  hits: number;
+  null_hits: number;
+  misses: number;
+  singleflight_coalesced: number;
+  db_loads: number;
+  invalidations: number;
+  hit_rate_pct: number;
+}
+
+export interface WorkbenchBootstrapResponse {
+  sessions: Session[];
+  pending_approvals_count: number;
+  pending_approvals: Array<Pick<ApprovalItem, "id" | "requester_id" | "client_id" | "status" | "scope" | "summary" | "created_at">>;
+  policies: PolicyConfigList;
+  risk_summary: {
+    high_concentration_clients: number;
+    open_risk_alert_tickets_count: number;
+    clients_below_margin_warning_count: number;
+    margin_warning_ratio: number;
+  };
+  eval_summary: Array<Pick<EvalRunOut, "id" | "name" | "status" | "total_cases" | "completed_cases" | "overall_pass_rate" | "created_at">>;
+  runtime_stats: { coordination_backend: string; cache: CacheStats };
+  stage_timings_ms: {
+    sessions_ms: number;
+    approvals_ms: number;
+    policies_ms: number;
+    risk_summary_ms: number;
+    eval_summary_ms: number;
+    total_ms: number;
+    sum_of_stages_ms: number;
+  };
+}
 export interface Usage { prompt_tokens: number; completion_tokens: number; cached_tokens: number; latency_ms: number }
 
 export interface UserMemoryItem {

@@ -32,8 +32,11 @@ from app.core.config import settings
 from app.core.rbac import PolicyDecision, authorize
 from app.db.models import AppUser, ApprovalRequest, ChatMessage
 from app.services.audit import AuditService
+from app.services.cache_service import SingleflightCache
+from app.services.client_data import ClientDataService
 from app.services.knowledge import KnowledgeService
 from app.services.market_data import MarketDataService
+from app.services.policy_service import DEFAULT_POLICIES, PolicyService
 
 TokenCallback = Callable[[str], Awaitable[None] | None]
 EventCallback = Callable[[str, str, dict[str, Any]], Awaitable[None] | None]
@@ -111,13 +114,18 @@ class FinancialAgentGraph:
         market_data: MarketDataService | None = None,
         checkpointer: Any | None = None,
         recent_turn_limit: int = 12,
+        client_cache: SingleflightCache | None = None,
+        policy_service: PolicyService | None = None,
     ) -> None:
         self.llm = llm or QwenLLMClient()
         self.knowledge = knowledge or KnowledgeService()
         self.context_manager = ContextManager(llm=self.llm)
         self.memory_store = MemoryStoreService()
         self.rag = RAGSubgraph(self.knowledge, self.llm)
-        self.tools = ToolCatalog(self.rag, market_data=market_data)
+        self.policy_service = policy_service
+        self.tools = ToolCatalog(
+            self.rag, market_data=market_data, client_data=ClientDataService(client_cache, policy_service),
+        )
         self.recent_turn_limit = recent_turn_limit
         builder = StateGraph(AgentState)
         builder.add_node("load_context", self._node("load_context", self._load_context))
@@ -292,6 +300,18 @@ class FinancialAgentGraph:
             usage=usage.model_dump(),
         )
 
+    async def _margin_policy_note(self) -> str:
+        keys = ("margin_warning_ratio", "margin_liquidation_ratio", "concentration_warning_weight")
+        values = await self.policy_service.get_map(_require_runtime().session) if self.policy_service else {}
+        thresholds = []
+        for key in keys:
+            value = values.get(key, DEFAULT_POLICIES[key].value)
+            thresholds.append(f"{key}={value:g} ({value * 100:g}%)")
+        return (
+            f"Active internal risk policy: {', '.join(thresholds)}. Use these thresholds when classifying "
+            "observed maintenance margin ratios and portfolio concentration."
+        )
+
     async def _planner(self, state: AgentState) -> dict[str, Any]:
         context = {
             "current_date": state.get("current_date"),
@@ -309,7 +329,7 @@ class FinancialAgentGraph:
         # Keep Planner isolated from cross-session watched_entity memories (while preserving
         # preference / domain_constraint / summary facts) so off-topic or underspecified
         # queries never silently auto-fill a client_id from long-term memory.
-        messages = [{"role": "system", "content": PLANNER_SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": f"{PLANNER_SYSTEM_PROMPT}\n{await self._margin_policy_note()}"}]
         planner_stable = _planner_stable_context(state)
         if planner_stable:
             messages.append({"role": "system", "content": planner_stable})
@@ -851,7 +871,7 @@ class FinancialAgentGraph:
         answer_parts: list[str] = []
         total = _usage(state)
         writer_usage = LLMUsage()
-        messages = [{"role": "system", "content": WRITER_SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": f"{WRITER_SYSTEM_PROMPT}\n{await self._margin_policy_note()}"}]
         if state.get("stable_context_message"):
             messages.append({"role": "system", "content": state["stable_context_message"]})
         messages.append({"role": "user", "content": json.dumps(prompt, ensure_ascii=False, default=str)})

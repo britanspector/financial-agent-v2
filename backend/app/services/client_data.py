@@ -1,11 +1,16 @@
 from datetime import date
+import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import FIN_MODELS
+from app.db.session import session_factory_from
+from app.services.cache_service import SingleflightCache
+from app.services.policy_service import CACHE_TTL_KEYS, CLIENT_CACHE_PREFIX, DEFAULT_POLICIES, PolicyService
 
 
 class DataRecord(BaseModel):
@@ -57,7 +62,63 @@ async def get_portfolio_analytics(session: AsyncSession, client_id: str, limit: 
 class ClientDataService:
     """Injectable facade used by the agent tool catalog."""
 
-    get_customer_context = staticmethod(get_customer_context)
-    get_margin_account = staticmethod(get_margin_account)
-    get_portfolio_positions = staticmethod(get_portfolio_positions)
-    get_portfolio_analytics = staticmethod(get_portfolio_analytics)
+    def __init__(
+        self,
+        cache: SingleflightCache | None = None,
+        policy_service: PolicyService | None = None,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
+    ) -> None:
+        self.cache = cache
+        self.policy_service = policy_service
+        self.session_factory = session_factory
+
+    async def _read(
+        self, query: Callable[..., Awaitable[DataResponse]], session: AsyncSession, client_id: str, *params: Any,
+    ) -> DataResponse:
+        if self.cache is None:
+            return await query(session, client_id, *params)
+
+        key = CLIENT_CACHE_PREFIX + json.dumps([query.__name__, client_id, *params], default=str, separators=(",", ":"))
+        factory = self.session_factory or session_factory_from(session)
+        ttl_key, null_ttl_key = CACHE_TTL_KEYS
+        ttl = int(DEFAULT_POLICIES[ttl_key].value)
+        null_ttl = int(DEFAULT_POLICIES[null_ttl_key].value)
+
+        async def load() -> dict[str, Any]:
+            async with factory() as read_session:
+                response = await query(read_session, client_id, *params)
+                return response.model_dump(mode="json")
+
+        async def resolve_ttls() -> tuple[int, int]:
+            assert self.policy_service is not None
+            async with factory() as policy_session:
+                values = await self.policy_service.get_map(policy_session)
+            return values.get(ttl_key, ttl), values.get(null_ttl_key, null_ttl)
+
+        value, _ = await self.cache.get_or_load(
+            key, load, ttl_seconds=ttl, null_ttl_seconds=null_ttl,
+            is_empty=lambda payload: payload["total"] == 0,
+            resolve_ttls=resolve_ttls if self.policy_service is not None else None,
+        )
+        if value is None:
+            return DataResponse(client_id=client_id, records=[], total=0)
+        return DataResponse.model_validate(value)
+
+    async def get_customer_context(self, session: AsyncSession, client_id: str) -> DataResponse:
+        return await self._read(get_customer_context, session, client_id)
+
+    async def get_margin_account(
+        self, session: AsyncSession, client_id: str, start_date: date | None = None,
+        end_date: date | None = None, limit: int = 100, offset: int = 0,
+    ) -> DataResponse:
+        return await self._read(get_margin_account, session, client_id, start_date, end_date, limit, offset)
+
+    async def get_portfolio_positions(
+        self, session: AsyncSession, client_id: str, limit: int = 100, offset: int = 0,
+    ) -> DataResponse:
+        return await self._read(get_portfolio_positions, session, client_id, limit, offset)
+
+    async def get_portfolio_analytics(
+        self, session: AsyncSession, client_id: str, limit: int = 100, offset: int = 0,
+    ) -> DataResponse:
+        return await self._read(get_portfolio_analytics, session, client_id, limit, offset)

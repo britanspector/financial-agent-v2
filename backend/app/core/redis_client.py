@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -18,6 +20,8 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 # Atomic compare-and-delete Lua script: guarantees a caller never deletes another caller's lock after TTL expiry.
 _UNLOCK_LUA_SCRIPT = """
@@ -36,6 +40,12 @@ end
 return 0
 """
 
+_CACHE_SET_IF_COUNTER_LUA_SCRIPT = """
+if (redis.call("get", KEYS[1]) or "0") == ARGV[1] then
+    return redis.call("set", KEYS[2], ARGV[2], "EX", ARGV[3])
+end
+"""
+
 
 class CoordinationUnavailableError(RuntimeError):
     """Configured Redis could not provide the requested coordination."""
@@ -51,6 +61,54 @@ class _InMemoryStore:
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._streams: dict[str, tuple[list[dict[str, Any]], float]] = {}
         self._stream_meta: dict[str, tuple[dict[str, Any], float]] = {}
+        self._cache: dict[str, tuple[str, float]] = {}
+        self._counters: dict[str, int] = {}
+        self._next_cache_sweep = 0.0
+
+    async def get_counter(self, key: str) -> int:
+        return self._counters.get(key, 0)
+
+    async def cache_delete_and_increment(self, key: str, counter_key: str) -> None:
+        async with self._lock:
+            await self.cache_delete(key)
+            self._counters[counter_key] = self._counters.get(counter_key, 0) + 1
+
+    async def cache_set_if_counter(
+        self, key: str, value: Any, *, counter_key: str, expected: int, ttl_seconds: int,
+    ) -> None:
+        async with self._lock:
+            if await self.get_counter(counter_key) == expected:
+                await self.cache_set(key, value, ttl_seconds=ttl_seconds)
+
+    async def cache_get(self, key: str) -> tuple[bool, Any]:
+        item = self._cache.get(key)
+        if item is None:
+            return False, None
+        raw, expires_at = item
+        if expires_at <= time.monotonic():
+            self._cache.pop(key, None)
+            return False, None
+        return True, json.loads(raw)
+
+    async def cache_set(self, key: str, value: Any, *, ttl_seconds: int) -> None:
+        now = time.monotonic()
+        if now >= self._next_cache_sweep:
+            for expired in [k for k, (_, expiry) in self._cache.items() if expiry <= now]:
+                self._cache.pop(expired, None)
+            self._next_cache_sweep = now + 30
+        self._cache[key] = (json.dumps(value, ensure_ascii=False), now + max(1, ttl_seconds))
+
+    async def cache_delete(self, key: str) -> None:
+        self._cache.pop(key, None)
+
+    async def cache_delete_prefix(self, prefix: str) -> int:
+        keys = [key for key in self._cache if key.startswith(prefix)]
+        now = time.monotonic()
+        deleted = 0
+        for key in keys:
+            _, expires_at = self._cache.pop(key)
+            deleted += expires_at > now
+        return deleted
 
     def _purge_expired(self) -> None:
         now = time.monotonic()
@@ -165,6 +223,89 @@ class CoordinationStore:
     @property
     def backend_kind(self) -> str:
         return self._backend_kind
+
+    async def get_counter(self, key: str) -> int | None:
+        try:
+            if self._redis is not None:
+                return int(await self._redis.get(key) or 0)
+            if not self.redis_url:
+                return await self._memory.get_counter(key)
+        except (RedisError, ValueError) as exc:
+            logger.warning("Cache counter read failed (%s)", type(exc).__name__)
+        return None
+
+    async def cache_delete_and_increment(self, key: str, counter_key: str) -> None:
+        try:
+            if self._redis is not None:
+                async with self._redis.pipeline(transaction=True) as transaction:
+                    transaction.delete(key)
+                    transaction.incr(counter_key)
+                    await transaction.execute()
+            elif not self.redis_url:
+                await self._memory.cache_delete_and_increment(key, counter_key)
+        except RedisError as exc:
+            logger.warning("Cache invalidation failed (%s)", type(exc).__name__)
+
+    async def cache_set_if_counter(
+        self, key: str, value: Any, *, counter_key: str, expected: int, ttl_seconds: int,
+    ) -> None:
+        try:
+            if self._redis is not None:
+                await self._redis.eval(
+                    _CACHE_SET_IF_COUNTER_LUA_SCRIPT, 2, counter_key, key,
+                    expected, json.dumps(value, ensure_ascii=False), max(1, ttl_seconds),
+                )
+            elif not self.redis_url:
+                await self._memory.cache_set_if_counter(
+                    key, value, counter_key=counter_key, expected=expected, ttl_seconds=ttl_seconds,
+                )
+        except (RedisError, TypeError, ValueError) as exc:
+            logger.warning("Versioned cache write failed (%s)", type(exc).__name__)
+
+    async def cache_get(self, key: str) -> tuple[bool, Any]:
+        try:
+            if self._redis is not None:
+                raw = await self._redis.get(key)
+                return (True, json.loads(raw)) if raw is not None else (False, None)
+            if not self.redis_url:
+                return await self._memory.cache_get(key)
+        except (RedisError, ValueError) as exc:
+            logger.warning("Cache read failed (%s)", type(exc).__name__)
+        return False, None
+
+    async def cache_set(self, key: str, value: Any, *, ttl_seconds: int) -> None:
+        try:
+            if self._redis is not None:
+                await self._redis.set(key, json.dumps(value, ensure_ascii=False), ex=max(1, ttl_seconds))
+            elif not self.redis_url:
+                await self._memory.cache_set(key, value, ttl_seconds=ttl_seconds)
+        except (RedisError, TypeError, ValueError) as exc:
+            logger.warning("Cache write failed (%s)", type(exc).__name__)
+
+    async def cache_delete(self, key: str) -> None:
+        try:
+            if self._redis is not None:
+                await self._redis.delete(key)
+            elif not self.redis_url:
+                await self._memory.cache_delete(key)
+        except RedisError as exc:
+            logger.warning("Cache delete failed (%s)", type(exc).__name__)
+
+    async def cache_delete_prefix(self, prefix: str) -> int:
+        if self._redis is None:
+            return 0 if self.redis_url else await self._memory.cache_delete_prefix(prefix)
+        pattern = re.sub(r"([*?\[\]\\])", r"\\\1", prefix) + "*"
+        cursor, deleted = 0, 0
+        try:
+            while True:
+                cursor, keys = await self._redis.scan(cursor=cursor, match=pattern, count=200)
+                if keys:
+                    deleted += await self._redis.delete(*keys)
+                if not cursor:
+                    break
+        except RedisError as exc:
+            logger.warning("Cache prefix delete failed (%s)", type(exc).__name__)
+        return deleted
 
     async def startup(self) -> str:
         if not self.redis_url:
@@ -294,7 +435,9 @@ class CoordinationStore:
         await self._memory.publish_event(channel, payload)
 
     @asynccontextmanager
-    async def subscribe_events(self, channel: str) -> AsyncIterator[AsyncIterator[dict[str, Any]]]:
+    async def subscribe_events(
+        self, channel: str, *, require_redis: bool = False,
+    ) -> AsyncIterator[AsyncIterator[dict[str, Any]]]:
         if self._redis is not None:
             async with self._redis.pubsub() as pubsub:
                 try:
@@ -304,7 +447,8 @@ class CoordinationStore:
                     if ack is None or ack.get("type") != "subscribe":
                         raise RedisError("Redis did not acknowledge subscription")
                 except RedisError:
-                    pass
+                    if require_redis:
+                        raise
                 else:
                     async def redis_iterator() -> AsyncIterator[dict[str, Any]]:
                         while True:
@@ -320,11 +464,15 @@ class CoordinationStore:
                                             continue
                                 return
                             except RedisError:
+                                if require_redis:
+                                    raise
                                 # SSE heartbeats still check durable state while Redis reconnects.
                                 await asyncio.sleep(1)
 
                     yield redis_iterator()
                     return
+        if require_redis:
+            raise CoordinationUnavailableError("Redis subscriptions are unavailable")
         async with self._memory.subscribe_events(channel) as iterator:
             yield iterator
 

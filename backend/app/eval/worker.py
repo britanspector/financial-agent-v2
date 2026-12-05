@@ -16,6 +16,7 @@ from app.core.redis_client import CoordinationStore, CoordinationUnavailableErro
 from app.db.models import EvalCaseResult, EvalRun
 from app.eval.metrics import compute_metrics
 from app.eval.runner import _apply_metrics, evaluate_single_case
+from app.services.policy_service import PolicyService
 
 
 def eval_event_channel(run_id: int) -> str:
@@ -236,7 +237,8 @@ class EvalRunWorker:
         cancel_event: asyncio.Event | None,
         rate_per_sec: float | None,
     ) -> dict[str, Any]:
-        effective_concurrency = max(1, min(8, concurrency))
+        effective_concurrency = max(1, min(16, concurrency))
+        policies = PolicyService(coordination)
         semaphore = asyncio.Semaphore(effective_concurrency)
         write_lock = asyncio.Lock()
         limiter = (
@@ -343,7 +345,8 @@ class EvalRunWorker:
                         )).scalars())
                         parent = await persist_session.get(EvalRun, run_id)
                         if parent is not None:
-                            _apply_metrics(parent, compute_metrics(all_rows))
+                            red_gate = await policies.get_value(persist_session, "eval_red_gate_min_rate")
+                            _apply_metrics(parent, compute_metrics(all_rows), red_gate_min_rate=red_gate)
                             parent.completed_cases = len(all_rows)
                             parent.failed_cases = sum(1 for item in all_rows if item.overall_pass is False)
                             await persist_session.commit()
@@ -378,8 +381,8 @@ class EvalRunWorker:
             all_rows = list((await session.execute(
                 select(EvalCaseResult).where(EvalCaseResult.run_id == run_id).order_by(EvalCaseResult.id)
             )).scalars())
-            if all_rows:
-                _apply_metrics(run, compute_metrics(all_rows))
+            red_gate = await policies.get_value(session, "eval_red_gate_min_rate")
+            _apply_metrics(run, compute_metrics(all_rows), red_gate_min_rate=red_gate)
             run.completed_cases = len(all_rows)
             run.failed_cases = sum(1 for item in all_rows if item.overall_pass is False)
             await session.commit()

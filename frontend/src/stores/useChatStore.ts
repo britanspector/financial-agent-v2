@@ -66,6 +66,7 @@ interface ChatState {
   activeEvidenceId: string | null;
   error: string | null;
   loadSessions: () => Promise<void>;
+  hydrateSessions: (sessions: Session[]) => Promise<void>;
   createSession: () => Promise<void>;
   selectSession: (id: number) => Promise<void>;
   refreshActiveSession: () => Promise<void>;
@@ -245,7 +246,24 @@ const streamReset = {
 
 export const useChatStore = create<ChatState>((set, get) => ({
   ...initialState,
-  loadSessions: async () => set({ sessions: await apiFetch<Session[]>("/api/sessions") }),
+  loadSessions: async () => get().hydrateSessions(await apiFetch<Session[]>("/api/sessions")),
+  hydrateSessions: async (sessions) => {
+    const state = get();
+    const byId = new Map(sessions.map((session) => [session.id, session]));
+    for (const session of state.sessions) {
+      const incoming = byId.get(session.id);
+      if (!incoming || Date.parse(session.updated_at) >= Date.parse(incoming.updated_at)) {
+        byId.set(session.id, session);
+      }
+    }
+    const merged = [...byId.values()].sort(
+      (a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id,
+    );
+    set({ sessions: merged });
+    if (get().activeSessionId === null && !get().isStreaming && merged[0]) {
+      await get().selectSession(merged[0].id);
+    }
+  },
   createSession: async () => {
     get().abortController?.abort();
     set(streamReset);

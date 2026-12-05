@@ -113,7 +113,13 @@ async def create_run(
     llm = getattr(graph, "llm", None) if graph is not None else None
     use_async = payload.async_execution if payload.async_execution is not None else (payload.mode == "live_qwen")
 
+    policies = request.app.state.policy_service
+    concurrency = payload.concurrency
+    if concurrency is None:
+        concurrency = await policies.get_value(session, "eval_max_concurrency")
+
     if not use_async:
+        red_gate = await policies.get_value(session, "eval_red_gate_min_rate")
         try:
             run = await run_evaluation(
                 session,
@@ -122,7 +128,8 @@ async def create_run(
                 mode=payload.mode,
                 domain_filter=payload.domain_filter,
                 limit=payload.limit,
-                concurrency=payload.concurrency,
+                concurrency=concurrency,
+                red_gate_min_rate=red_gate,
                 actor_user_id=user.id,
                 graph=graph,
                 llm=llm,
@@ -146,7 +153,7 @@ async def create_run(
         metrics_json={"selected_case_ids": [case["case_id"] for case in cases]},
         completed_cases=0,
         failed_cases=0,
-        concurrency=payload.concurrency,
+        concurrency=concurrency,
         funnel_metrics_json=compute_metrics([])["funnel_metrics_json"],
         root_cause_json=compute_metrics([])["root_cause_json"],
         domain_metrics_json={},
@@ -163,7 +170,7 @@ async def create_run(
         cases,
         version_tag=payload.version_tag,
         mode=payload.mode,
-        concurrency=payload.concurrency,
+        concurrency=concurrency,
         actor_user_id=user.id,
         session_factory=_session_factory(request),
         coordination=_coordination(request),
@@ -289,7 +296,8 @@ async def rerun_failed_cases(
         copied_rows.append(clone)
 
     await session.flush()
-    _apply_metrics(child, compute_metrics(copied_rows))
+    red_gate = await request.app.state.policy_service.get_value(session, "eval_red_gate_min_rate")
+    _apply_metrics(child, compute_metrics(copied_rows), red_gate_min_rate=red_gate)
     child.completed_cases = len(passed_rows)
     await session.commit()
     await session.refresh(child)
@@ -387,6 +395,7 @@ async def stream_run_events(
 async def update_attribution(
     case_result_id: int,
     payload: EvalAttributionUpdate,
+    request: Request,
     user: AppUser = Depends(eval_manager),
     session: AsyncSession = Depends(get_session),
 ):
@@ -405,7 +414,8 @@ async def update_attribution(
     all_cases = list((await session.execute(
         select(EvalCaseResult).where(EvalCaseResult.run_id == run.id).order_by(EvalCaseResult.id)
     )).scalars())
-    _apply_metrics(run, compute_metrics(all_cases))
+    red_gate = await request.app.state.policy_service.get_value(session, "eval_red_gate_min_rate")
+    _apply_metrics(run, compute_metrics(all_cases), red_gate_min_rate=red_gate)
     await session.commit()
     await session.refresh(case)
     await session.refresh(run)

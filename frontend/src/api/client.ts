@@ -1,4 +1,5 @@
 import { useAuthStore } from "@/stores/useAuthStore";
+import type { PolicyConfigItem, PolicyConfigList, PolicyValue, WorkbenchBootstrapResponse } from "@/types/api";
 import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, ApprovalStatusEvent, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalProgressEvent, EvalRerunFailedPayload, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
 
 export class ApiError extends Error {
@@ -35,6 +36,21 @@ function generateIdempotencyKey(): string {
     return crypto.randomUUID();
   }
   return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function getWorkbenchBootstrap(): Promise<WorkbenchBootstrapResponse> {
+  return apiFetch<WorkbenchBootstrapResponse>("/api/workbench/bootstrap");
+}
+
+export function listPolicies(): Promise<PolicyConfigList> {
+  return apiFetch<PolicyConfigList>("/api/policies");
+}
+
+export function updatePolicy(key: string, value: PolicyValue): Promise<PolicyConfigItem> {
+  return apiFetch<PolicyConfigItem>(`/api/policies/${encodeURIComponent(key)}`, {
+    method: "PUT",
+    body: JSON.stringify({ value }),
+  });
 }
 
 export function listApprovals(status?: ApprovalStatus): Promise<ApprovalItem[]> {

@@ -203,13 +203,13 @@ class EvalRunCreate(BaseModel):
     mode: EvalMode = "offline_replay"
     domain_filter: str | None = None
     limit: int | None = Field(default=None, ge=1, le=30)
-    concurrency: int = Field(default=4, ge=1, le=8)
+    concurrency: int | None = Field(default=None, ge=1, le=16)
     async_execution: bool | None = None
 
 
 class EvalRerunFailedCreate(BaseModel):
     name: str | None = Field(default=None, max_length=200)
-    concurrency: int = Field(default=4, ge=1, le=8)
+    concurrency: int = Field(default=4, ge=1, le=16)
     async_execution: bool | None = None
 
 
@@ -262,6 +262,7 @@ class EvalRunOut(BaseModel):
     finished_at: datetime | None = None
     evaluable_cases: int
     overall_pass_rate: float
+    metrics_json: dict[str, Any]
     funnel_metrics_json: dict[str, Any]
     root_cause_json: dict[str, Any]
     domain_metrics_json: dict[str, Any]

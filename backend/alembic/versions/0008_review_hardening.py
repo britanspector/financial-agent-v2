@@ -37,8 +37,11 @@ def _matching_task(ticket):
 def upgrade():
     bind = op.get_bind()
     inspector = sa.inspect(bind)
-    op.add_column(_TABLE, sa.Column("approval_task_key", sa.String(128), nullable=True))
-    op.add_column("eval_runs", sa.Column("metrics_json", sa.JSON(), nullable=False, server_default=sa.text("'{}'")))
+    # The initial revision creates current metadata on a fresh database.
+    if "approval_task_key" not in {column["name"] for column in inspector.get_columns(_TABLE)}:
+        op.add_column(_TABLE, sa.Column("approval_task_key", sa.String(128), nullable=True))
+    if "metrics_json" not in {column["name"] for column in inspector.get_columns("eval_runs")}:
+        op.add_column("eval_runs", sa.Column("metrics_json", sa.JSON(), nullable=False, server_default=sa.text("'{}'")))
 
     unique_constraints = [
         item for item in inspector.get_unique_constraints(_TABLE)
@@ -50,9 +53,11 @@ def upgrade():
                 batch.drop_constraint(item["name"] or _OLD_INDEX, type_="unique")
         else:
             op.drop_constraint(item["name"], _TABLE, type_="unique")
-    for index in sa.inspect(bind).get_indexes(_TABLE):
-        if index["name"] == _OLD_INDEX:
-            op.drop_index(_OLD_INDEX, table_name=_TABLE)
+    indexes = {index["name"] for index in sa.inspect(bind).get_indexes(_TABLE)}
+    if _OLD_INDEX in indexes:
+        op.drop_index(_OLD_INDEX, table_name=_TABLE)
+    if _NEW_INDEX in indexes:
+        return
 
     metadata = sa.MetaData()
     tickets = sa.Table(_TABLE, metadata, autoload_with=bind)

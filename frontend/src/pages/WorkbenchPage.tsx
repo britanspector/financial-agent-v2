@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Building2, ChevronDown, Code2, LogOut, PanelRightClose, PanelRightOpen, UserRound } from "lucide-react";
-import { listApprovals } from "@/api/client";
+import { getWorkbenchBootstrap, listApprovals, listPolicies } from "@/api/client";
 import { ChatPanel } from "@/components/ChatPanel";
 import { InspectorDrawer } from "@/components/InspectorDrawer";
 import { SessionSidebar } from "@/components/SessionSidebar";
@@ -11,12 +11,13 @@ import { ApprovalsPage } from "@/pages/ApprovalsPage";
 import { AuditLogPage } from "@/pages/AuditLogPage";
 import { EvalDashboardPage } from "@/pages/EvalDashboardPage";
 import { MemoriesPage } from "@/pages/MemoriesPage";
+import { PoliciesPage } from "@/pages/PoliciesPage";
 import { RiskTicketsPage } from "@/pages/RiskTicketsPage";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useChatStore } from "@/stores/useChatStore";
-import type { RetrievalMode, UserRole } from "@/types/api";
+import type { PolicyConfigItem, RetrievalMode, UserRole, WorkbenchBootstrapResponse } from "@/types/api";
 
-type WorkspaceView = "chat" | "memories" | "approvals" | "audit" | "risk" | "eval";
+type WorkspaceView = "chat" | "memories" | "approvals" | "audit" | "risk" | "eval" | "policies";
 
 function defaultViewForRole(role?: UserRole): WorkspaceView {
   if (role === "compliance") return "approvals";
@@ -26,16 +27,21 @@ function defaultViewForRole(role?: UserRole): WorkspaceView {
 
 function allowedViewsForRole(role?: UserRole): Set<WorkspaceView> {
   if (role === "advisor") return new Set(["chat", "memories", "approvals"]);
-  if (role === "compliance") return new Set(["approvals", "audit", "risk", "chat", "memories"]);
-  return new Set(["eval", "chat", "approvals", "audit", "risk", "memories"]);
+  if (role === "compliance") return new Set(["approvals", "audit", "risk", "chat", "memories", "policies"]);
+  return new Set(["eval", "chat", "approvals", "audit", "risk", "memories", "policies"]);
 }
 
 export function WorkbenchPage() {
   const { user, logout } = useAuthStore();
-  const { loadSessions, reset, retrievalMode, setRetrievalMode, drawerOpen, setDrawer } = useChatStore();
+  const { loadSessions, hydrateSessions, reset, retrievalMode, setRetrievalMode, drawerOpen, setDrawer } = useChatStore();
   const [activeView, setActiveView] = useState<WorkspaceView>(() => defaultViewForRole(user?.role));
   const [devModeEnabled, setDevModeEnabled] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
+  const [policies, setPolicies] = useState<PolicyConfigItem[]>([]);
+  const evalConcurrency = policies.find((item) => item.key === "eval_max_concurrency")?.value;
+  const [bootstrapStats, setBootstrapStats] = useState<Pick<WorkbenchBootstrapResponse, "stage_timings_ms" | "runtime_stats">>();
+  const initialRequest = useRef<{ key: string; promise: Promise<WorkbenchBootstrapResponse> } | null>(null);
+  const workspaceKey = user ? `${user.id}:${user.role}` : null;
   const isDeveloperMode = user?.role === "admin" && devModeEnabled;
   const refreshPending = useCallback(async () => {
     try {
@@ -46,10 +52,49 @@ export function WorkbenchPage() {
   }, []);
 
   useEffect(() => {
+    if (!workspaceKey) {
+      initialRequest.current = null;
+      return;
+    }
     setActiveView(defaultViewForRole(user?.role));
-    void loadSessions();
-    void refreshPending();
-  }, [loadSessions, refreshPending, user?.id, user?.role]);
+    if (initialRequest.current?.key !== workspaceKey) {
+      if (initialRequest.current) reset();
+      setPendingCount(0);
+      setPolicies([]);
+      setBootstrapStats(undefined);
+      initialRequest.current = { key: workspaceKey, promise: getWorkbenchBootstrap() };
+    }
+    let current = true;
+    void initialRequest.current.promise.then((data) => {
+      if (!current) return;
+      void hydrateSessions(data.sessions);
+      setPendingCount(data.pending_approvals_count);
+      setPolicies(data.policies.items);
+      setBootstrapStats(data);
+    }, () => {
+      if (!current) return;
+      void loadSessions().catch(() => undefined);
+      void refreshPending();
+      if (user?.role !== "advisor") {
+        void listPolicies().then((data) => { if (current) setPolicies(data.items); }, () => undefined);
+      }
+    });
+    return () => { current = false; };
+  }, [workspaceKey, user?.role, hydrateSessions, loadSessions, refreshPending, reset]);
+
+  async function refreshPolicies() {
+    const request = initialRequest.current;
+    const data = await getWorkbenchBootstrap();
+    if (initialRequest.current !== request) return;
+    setBootstrapStats(data);
+    setPolicies(data.policies.items);
+    setPendingCount(data.pending_approvals_count);
+  }
+
+  function onPolicyUpdated(item: PolicyConfigItem) {
+    if (initialRequest.current?.key !== workspaceKey) return;
+    setPolicies((previous) => previous.map((row) => row.key === item.key && row.version <= item.version ? item : row));
+  }
 
   useEffect(() => {
     if (user?.role !== "admin") setRetrievalMode("auto");
@@ -105,6 +150,8 @@ export function WorkbenchPage() {
             { id: "risk", label: "风险工单" },
             { id: "memories", label: "长期记忆" },
           ];
+
+  if (user.role !== "advisor") nav.push({ id: "policies", label: "策略配置" });
 
   return (
     <div className="flex h-screen min-h-[620px] flex-col overflow-hidden bg-slate-100">
@@ -213,7 +260,20 @@ export function WorkbenchPage() {
         {activeView === "memories" && <MemoriesPage />}
         {activeView === "audit" && user.role !== "advisor" && <AuditLogPage isDeveloperMode={isDeveloperMode} />}
         {activeView === "risk" && user.role !== "advisor" && <RiskTicketsPage />}
-        {activeView === "eval" && user.role === "admin" && <EvalDashboardPage />}
+        {activeView === "eval" && user.role === "admin" && (
+          <EvalDashboardPage defaultConcurrency={typeof evalConcurrency === "number" ? evalConcurrency : undefined} />
+        )}
+        {activeView === "policies" && user.role !== "advisor" && (
+          <PoliciesPage
+            key={workspaceKey}
+            items={policies}
+            role={user.role}
+            timings={bootstrapStats?.stage_timings_ms}
+            cache={bootstrapStats?.runtime_stats.cache}
+            onRefresh={refreshPolicies}
+            onUpdated={onPolicyUpdated}
+          />
+        )}
       </main>
     </div>
   );

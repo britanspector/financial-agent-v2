@@ -5,12 +5,24 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent.checkpointer import CheckpointerManager
 from app.agent.graph import FinancialAgentGraph
-from app.api import approvals, audit, auth, chat, clients, evals, knowledge, memories, sessions
+from app.api import approvals, audit, auth, chat, clients, evals, knowledge, memories, policies, sessions, workbench
 from app.core.redis_client import CoordinationStore
 from app.db.session import AsyncSessionLocal
 from app.eval.worker import EvalRunWorker
 from app.services.approval_worker import ApprovalResumeWorker
+from app.services.cache_service import SingleflightCache
 from app.services.chat_stream_manager import ChatStreamManager
+from app.services.policy_service import PolicyService
+
+
+def _configure_runtime(application: FastAPI, coordination: CoordinationStore, checkpointer=None) -> None:
+    application.state.coordination = coordination
+    application.state.client_cache = SingleflightCache(coordination)
+    application.state.policy_service = PolicyService(coordination, application.state.client_cache)
+    application.state.agent_graph = FinancialAgentGraph(
+        checkpointer=checkpointer, client_cache=application.state.client_cache,
+        policy_service=application.state.policy_service,
+    )
 
 
 @asynccontextmanager
@@ -24,32 +36,35 @@ async def lifespan(application: FastAPI):
     chat_stream_manager = ChatStreamManager()
 
     application.state.checkpointer_manager = manager
-    application.state.agent_graph = FinancialAgentGraph(checkpointer=checkpointer)
-    application.state.coordination = coordination
+    _configure_runtime(application, coordination, checkpointer)
     application.state.approval_worker = worker
     application.state.eval_worker = eval_worker
     application.state.chat_stream_manager = chat_stream_manager
     application.state.session_factory = AsyncSessionLocal
 
-    await worker.recover_unfinished(
-        graph=application.state.agent_graph,
-        coordination=coordination,
-        session_factory=AsyncSessionLocal,
-    )
-    await eval_worker.recover_interrupted(AsyncSessionLocal, coordination)
     try:
+        async with AsyncSessionLocal.begin() as session:
+            await application.state.policy_service.get_all(session)
+        application.state.policy_service.start()
+        await worker.recover_unfinished(
+            graph=application.state.agent_graph,
+            coordination=coordination,
+            session_factory=AsyncSessionLocal,
+        )
+        await eval_worker.recover_interrupted(AsyncSessionLocal, coordination)
         yield
     finally:
         await chat_stream_manager.shutdown()
         await eval_worker.shutdown()
         await worker.shutdown()
+        await application.state.client_cache.shutdown()
+        await application.state.policy_service.shutdown()
         await coordination.shutdown()
         await manager.shutdown()
 
 
 app = FastAPI(title="Financial Agent V2", lifespan=lifespan)
-app.state.agent_graph = FinancialAgentGraph()
-app.state.coordination = CoordinationStore(redis_url="")
+_configure_runtime(app, CoordinationStore(redis_url=""))
 app.state.approval_worker = ApprovalResumeWorker()
 app.state.eval_worker = EvalRunWorker()
 app.state.chat_stream_manager = ChatStreamManager()
@@ -70,6 +85,8 @@ app.include_router(approvals.router)
 app.include_router(memories.router)
 app.include_router(evals.router)
 app.include_router(chat.router)
+app.include_router(policies.router)
+app.include_router(workbench.router)
 
 
 @app.get("/api/health")
@@ -83,4 +100,5 @@ async def health_runtime():
     return {
         "status": "ok",
         "coordination_backend": coordination.backend_kind if coordination is not None else "memory",
+        "client_cache": app.state.client_cache.stats(),
     }

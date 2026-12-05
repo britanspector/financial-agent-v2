@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { useChatStore } from "@/stores/useChatStore";
+import type { WorkbenchBootstrapResponse } from "@/types/api";
 
 function frame(id: number, event: string, data: object) {
   return `id: ${id}
@@ -13,6 +14,54 @@ afterEach(() => {
   useChatStore.getState().reset();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("hydrates bootstrap sessions, selects the first one, and skips listing sessions", async () => {
+  const bootstrap = {
+    sessions: [
+      { id: 3, title: "Recent", created_at: "2026-01-02", updated_at: "2026-01-03" },
+      { id: 2, title: "Earlier", created_at: "2026-01-01", updated_at: "2026-01-02" },
+    ],
+    policies: {
+      items: [{ key: "margin_warning_ratio", value: 1.45, category: "risk", version: 1, description: "Warning", updated_by: null, updated_at: "2026-01-01" }],
+      values: { margin_warning_ratio: 1.45 },
+    },
+  } satisfies Pick<WorkbenchBootstrapResponse, "sessions" | "policies">;
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(Response.json([]))
+    .mockResolvedValueOnce(Response.json({ active: false, run: null }));
+  vi.stubGlobal("fetch", fetchMock);
+
+  await useChatStore.getState().hydrateSessions(bootstrap.sessions);
+  expect(useChatStore.getState()).toMatchObject({ activeSessionId: 3, sessions: bootstrap.sessions });
+  expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
+    "/api/sessions/3/messages",
+    "/api/chat/sessions/3/active-run",
+  ]);
+  await useChatStore.getState().hydrateSessions([...bootstrap.sessions].reverse());
+  expect(useChatStore.getState().activeSessionId).toBe(3);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("keeps a newly created chat when bootstrap arrives (streaming: %s)", async (isStreaming) => {
+  const older = { id: 2, title: "Earlier", created_at: "2026-01-01", updated_at: "2026-01-02" };
+  const created = { id: 3, title: "New chat", created_at: "2026-01-03", updated_at: "2026-01-03" };
+  const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(created));
+  vi.stubGlobal("fetch", fetchMock);
+  await useChatStore.getState().createSession();
+  const controller = new AbortController();
+  const streamState = isStreaming
+    ? { isStreaming, activeRunId: "new-run", abortController: controller }
+    : { isStreaming, activeRunId: null, abortController: null };
+  useChatStore.setState(streamState);
+
+  await useChatStore.getState().hydrateSessions([older]);
+
+  expect(useChatStore.getState()).toMatchObject({
+    sessions: [created, older], activeSessionId: created.id, ...streamState,
+  });
+  expect(controller.signal.aborted).toBe(false);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
 it("reconnects after premature EOF using the last delivered SSE ID", async () => {

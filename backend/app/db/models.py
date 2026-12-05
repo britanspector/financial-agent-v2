@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import JSON, Boolean, DateTime, Float, Index, Integer, String, Text, text
@@ -22,6 +22,7 @@ class AppUser(Base):
 
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
+    __table_args__ = (Index("idx_chat_sessions_user_updated", "user_id", "updated_at"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(Integer, index=True)
     title: Mapped[str] = mapped_column(String(255), default="New session")
@@ -53,6 +54,7 @@ class UserMemory(Base):
 
 class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
+    __table_args__ = (Index("idx_approval_requests_status_created", "status", "created_at"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     requester_id: Mapped[int] = mapped_column(Integer, index=True)
     scope: Mapped[str] = mapped_column(String(100))
@@ -104,6 +106,7 @@ class RiskAlertTicket(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
+    __table_args__ = (Index("idx_audit_logs_user_created", "actor_user_id", "created_at"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     actor_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     action: Mapped[str] = mapped_column(String(100))
@@ -111,6 +114,20 @@ class AuditLog(Base):
     policy_decision: Mapped[str | None] = mapped_column(String(30), nullable=True)
     details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, index=True)
+
+
+class PolicyConfig(Base):
+    __tablename__ = "policy_configs"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    category: Mapped[str] = mapped_column(String(50), nullable=False, default="risk")
+    description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
 
 
 class EvalRun(Base):
@@ -190,9 +207,22 @@ FIN_TABLES = {
     "user_return_rank": {"user_id": String(100), "rank_date": String(50), "peer_group_key": String(100), "peer_group_size": Integer, "period_return": Float, "benchmark_excess_return": Float, "return_rank": Integer, "return_percentile": Float, "drawdown_rank": Integer, "risk_adjusted_rank": Integer},
 }
 
+FIN_INDEXES = {
+    "margin_daily": ("idx_fin_margin_daily_user_trade_date", "user_id", "trade_date"),
+    "stock_position": ("idx_fin_stock_position_user_snapshot", "user_id", "snapshot_date"),
+    "report_metrics": ("idx_fin_report_metrics_user_report_date", "user_id", "report_date"),
+    "industry_position": ("idx_fin_industry_position_user_snapshot", "user_id", "snapshot_date"),
+    "factors": ("idx_fin_factors_user_snapshot", "user_id", "snapshot_date"),
+    "user_return_rank": ("idx_fin_user_return_rank_user_date", "user_id", "rank_date"),
+    "users": ("idx_fin_users_user_id", "user_id"),
+}
+
+
 def _make_fin_model(source_name: str, columns: dict[str, Any]) -> type[Base]:
     attrs: dict[str, Any] = {"__tablename__": f"fin_{source_name}", "id": mapped_column(Integer, primary_key=True, autoincrement=True)}
     attrs.update({name: mapped_column(type_, nullable=True) for name, type_ in columns.items()})
+    if source_name in FIN_INDEXES:
+        attrs["__table_args__"] = (Index(*FIN_INDEXES[source_name]),)
     return type(f"Fin{source_name.title().replace('_', '')}", (Base,), attrs)
 
 FIN_MODELS = {name: _make_fin_model(name, columns) for name, columns in FIN_TABLES.items()}
