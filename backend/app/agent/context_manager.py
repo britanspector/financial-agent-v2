@@ -43,6 +43,13 @@ class ContextSelection(BaseModel):
     summary_llm_call: dict[str, Any] | None = None
 
 
+def format_stable_context(memory_block: str, summary_facts: list[str]) -> str:
+    summary_block = ""
+    if summary_facts:
+        summary_block = "[Layer 3: Stable session summary]\n" + "\n".join(f"- {fact}" for fact in summary_facts)
+    return "\n\n".join(part for part in (memory_block, summary_block) if part)
+
+
 def estimate_tokens(text: str) -> int:
     """Cheap UTF-8/CJK-aware estimate with no tokenizer or network dependency."""
 
@@ -131,10 +138,6 @@ class ContextManager:
             current_query=current_query,
         )
         memory_block = MemoryStoreService.format_stable_memory_block(memories)
-        summary_block = ""
-        if summary_facts:
-            summary_block = "[Layer 3: Stable session summary]\n" + "\n".join(f"- {fact}" for fact in summary_facts)
-        stable_context = "\n\n".join(part for part in (memory_block, summary_block) if part)
         summary_text = "\n".join(summary_facts)
         retrieved_text = _turns_text(retrieved)
         recent_text = _turns_text(recent)
@@ -167,7 +170,7 @@ class ContextManager:
             stable_summary_facts=summary_facts,
             retrieved_history=retrieved,
             recent_turns=recent,
-            stable_context_message=stable_context,
+            stable_context_message=format_stable_context(memory_block, summary_facts),
             metrics=metrics,
             summary_llm_call=summary_llm_call,
         )

@@ -12,7 +12,6 @@ from redis.exceptions import ConnectionError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.datastructures import State
 
-from app.agent.graph import AgentRuntime, FinancialAgentGraph, _runtime
 from app.core.config import settings
 from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.core.security import hash_password
@@ -289,7 +288,7 @@ async def test_policy_reader_cannot_refill_cache_after_concurrent_update(api, mo
     assert next(row["value"] for row in cached["items"] if row["key"] == "margin_warning_ratio") == 1.6
 
 
-async def test_agent_policy_prompt_preserves_threshold_precision(api):
+async def test_runtime_risk_policies_preserve_threshold_precision(api):
     client, headers, factory, _, _ = api
     for key, value in (
         ("margin_warning_ratio", 1.456), ("margin_liquidation_ratio", 1.321), ("concentration_warning_weight", 0.567),
@@ -297,17 +296,11 @@ async def test_agent_policy_prompt_preserves_threshold_precision(api):
         response = await client.put(f"/api/policies/{key}", headers=headers["admin"], json={"value": value})
         response.raise_for_status()
 
-    graph = FinancialAgentGraph(policy_service=app.state.policy_service)
     async with factory() as session:
-        actor = await session.scalar(sa.select(AppUser).where(AppUser.role == "admin"))
-        token = _runtime.set(AgentRuntime(session=session, user=actor))
-        try:
-            prompt = await graph._margin_policy_note()
-        finally:
-            _runtime.reset(token)
-    assert "margin_warning_ratio=1.456 (145.6%)" in prompt
-    assert "margin_liquidation_ratio=1.321 (132.1%)" in prompt
-    assert "concentration_warning_weight=0.567 (56.7%)" in prompt
+        values = await app.state.policy_service.get_map(session)
+    assert values["margin_warning_ratio"] == 1.456
+    assert values["margin_liquidation_ratio"] == 1.321
+    assert values["concentration_warning_weight"] == 0.567
 
 
 async def test_bootstrap_scopes_and_client_cache_hot_reload(api):

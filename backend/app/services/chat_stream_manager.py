@@ -165,8 +165,9 @@ class ChatStreamManager:
                         interrupt_payload = state.get("interrupt_payload", {})
                         await _emit("approval_required", {
                             **interrupt_payload,
-                            "approval_id": interrupt_payload.get("approval_id"),
                             "message_id": assistant.id,
+                            "answer": assistant.content,
+                            "evidence": state.get("evidence_map", {}),
                         })
                         await _emit("done", {
                             "run_id": run_id,
@@ -409,13 +410,10 @@ async def _save_assistant_message(session: AsyncSession, session_id: int, state:
     }
     if interrupted:
         metadata.update(approval_id=approval_id, approval={**approval, "status": "pending"})
-    content = state.get("answer", "")
-    if interrupted:
-        content = f"该请求涉及受控操作，已提交合规审批（审批单 #{approval_id}），等待审批后将自动继续执行。"
     row = ChatMessage(
         session_id=session_id,
         role="assistant",
-        content=content,
+        content=state.get("answer", ""),
         metadata_json=metadata,
     )
     session.add(row)

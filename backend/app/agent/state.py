@@ -16,9 +16,14 @@ class PlannedTask(BaseModel):
 
 class PlannerOutput(BaseModel):
     extracted_entities: dict[str, Any] = Field(default_factory=dict)
+    scope: Literal["in_scope", "out_of_scope", "context_dependent"] | None = None
     decision: Literal["execute", "clarify", "no_tool"]
     direct_reply: str | None = None
     tasks: list[PlannedTask] = Field(default_factory=list)
+
+
+class RequestScopeOutput(BaseModel):
+    scope: Literal["in_scope", "out_of_scope", "context_dependent"]
 
 
 class EvidenceGateOutput(BaseModel):
@@ -35,6 +40,7 @@ class AgentState(TypedDict, total=False):
     user: dict[str, Any]
     current_date: str
     stable_context_message: str
+    stable_summary_facts: list[str]
     retrieved_history: list[dict[str, Any]]
     recent_turns: list[dict[str, Any]]
     long_term_memories: list[dict[str, Any]]

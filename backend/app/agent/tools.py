@@ -24,6 +24,10 @@ class ClientInput(BaseModel):
     client_id: str = Field(min_length=1, max_length=100)
 
 
+class CustomerContextInput(ClientInput):
+    as_of: date | None = None
+
+
 class MarginInput(ClientInput):
     start_date: date | None = None
     end_date: date | None = None
@@ -69,7 +73,7 @@ class ToolSpec(BaseModel):
 
 
 TOOL_SPECS = [
-    ToolSpec(name="get_customer_context", description="Read a customer's profile, tier, and risk context.", scope="read:customer_context", input_model=ClientInput),
+    ToolSpec(name="get_customer_context", description="Read a customer's profile and dated suitability snapshot, including trading eligibility.", scope="read:customer_context", input_model=CustomerContextInput),
     ToolSpec(name="get_margin_account", description="Read a customer's dated margin-account history.", scope="read:margin_account", input_model=MarginInput),
     ToolSpec(name="get_portfolio_positions", description="Read a customer's current stock positions.", scope="read:portfolio_positions", input_model=PaginatedClientInput),
     ToolSpec(name="get_portfolio_analytics", description="Read a customer's portfolio performance analytics.", scope="read:portfolio_analytics", input_model=PaginatedClientInput),
@@ -123,7 +127,7 @@ class ToolCatalog:
         spec = TOOL_SPEC_BY_NAME[name]
         values = spec.input_model.model_validate(arguments)
         if name == "get_customer_context":
-            result = await self.client_data.get_customer_context(session, values.client_id)
+            result = await self.client_data.get_customer_context(session, values.client_id, values.as_of or date.today())
         elif name == "get_margin_account":
             result = await self.client_data.get_margin_account(session, **values.model_dump())
         elif name == "get_portfolio_positions":

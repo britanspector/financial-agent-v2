@@ -6,7 +6,7 @@ import json
 import pytest
 import httpx
 
-from app.agent.graph import MAX_TASKS_PER_PLAN, _normalize_planner_payload, _ungrounded_client_ids
+from app.agent.graph import MAX_TASKS_PER_PLAN, _has_ungrounded_client, _normalize_planner_payload
 from app.agent.llm import LLMUsage, QwenLLMClient, _extract_json
 from app.agent.rag_subgraph import RAGSubgraph
 from app.eval.projector import project_current_turn
@@ -204,10 +204,10 @@ def test_projector_preserves_60_day_extrema_and_latest_date_without_duplication(
 
 def test_ungrounded_client_ids_catches_guessed_client_but_allows_shorthand() -> None:
     tasks = [{"tool_name": "get_margin_account", "arguments": {"client_id": "syn-user-0001"}}]
-    assert _ungrounded_client_ids(tasks, {"message": "帮我查一下这个客户最新的维持担保比例", "recent_turns": []}) == ["syn-user-0001"]
-    assert _ungrounded_client_ids(tasks, {"message": "帮我瞅瞅 0001 最近两融有风险吗", "recent_turns": []}) == []
-    assert _ungrounded_client_ids(
+    assert _has_ungrounded_client(tasks, {"message": "帮我查一下这个客户最新的维持担保比例", "recent_turns": []})
+    assert not _has_ungrounded_client(tasks, {"message": "帮我瞅瞅 0001 最近两融有风险吗", "recent_turns": []})
+    assert not _has_ungrounded_client(
         tasks,
         {"message": "他最新持仓怎么样", "recent_turns": [{"role": "user", "content": "查一下 syn-user-0001"}]},
-    ) == []
+    )
 

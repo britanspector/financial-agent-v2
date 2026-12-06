@@ -8,6 +8,7 @@ from typing import Any
 
 _EXCLUDED_KEYS = {
     "stable_context_message",
+    "stable_summary_facts",
     "recent_turns",
     "retrieved_history",
     "long_term_memories",
@@ -18,6 +19,7 @@ _EXCLUDED_KEYS = {
 _DATE_KEYS = ("trade_date", "as_of_date", "snapshot_date", "report_date", "date", "created_at")
 _KEY_NUMERIC_FIELDS = (
     "maintenance_margin_ratio",
+    "credit_utilization",
     "credit_utilization_rate",
     "margin_debt",
     "collateral_value",
@@ -146,6 +148,24 @@ def _current_payload(payload: dict[str, Any], turn_id: str | int | None) -> dict
     return payload
 
 
+def graph_tool_calls(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Represent executed tools and any operations still behind an approval gate."""
+    results = state.get("task_results")
+    tasks = dict(results) if isinstance(results, dict) else {}
+    if state.get("interrupted"):
+        tasks.update({task["task_id"]: task for task in state.get("validated_tasks", [])
+                      if task.get("status") == "needs_approval"})
+    return [
+        {
+            "name": item.get("tool_name"), "arguments": item.get("arguments", {}), "status": item.get("status"),
+            "result": item.get("data") if item.get("status") == "success" else None,
+            "error": item.get("error"),
+            **({"turn_id": item["turn_id"]} if "turn_id" in item else {}),
+        }
+        for item in tasks.values() if isinstance(item, dict)
+    ]
+
+
 def project_current_turn(
     payload: dict[str, Any],
     *,
@@ -167,27 +187,15 @@ def project_current_turn(
     raw_evidence = state.get("evidence_map", state.get("evidence", {}))
     has_evidence = isinstance(raw_evidence, dict) and bool(raw_evidence)
 
-    task_results = state.get("task_results", {})
     tool_calls: list[dict[str, Any]] = []
-    if isinstance(task_results, dict):
-        for item in task_results.values():
-            if belongs(item):
-                res_data = item.get("data") if item.get("status") == "success" else None
-                tool_calls.append({
-                    "name": item.get("tool_name"),
-                    "arguments": item.get("arguments", {}),
-                    "status": item.get("status"),
-                    "result_summary": _summarize_tool_result_brief(res_data) if has_evidence else res_data,
-                    "error": item.get("error"),
-                })
-    if not tool_calls and isinstance(state.get("tool_calls"), list):
-        for item in state["tool_calls"]:
-            if not belongs(item):
-                continue
-            compact_tc = {k: v for k, v in item.items() if k != "result"}
-            if "result" in item:
-                compact_tc["result_summary"] = _summarize_tool_result_brief(item["result"]) if has_evidence else item["result"]
-            tool_calls.append(compact_tc)
+    raw_calls = [item for item in graph_tool_calls(state) if belongs(item)]
+    if not raw_calls and isinstance(state.get("tool_calls"), list):
+        raw_calls = [item for item in state["tool_calls"] if belongs(item)]
+    for item in raw_calls:
+        compact_tc = {key: value for key, value in item.items() if key != "result"}
+        if "result" in item:
+            compact_tc["result_summary"] = _summarize_tool_result_brief(item["result"]) if has_evidence else item["result"]
+        tool_calls.append(compact_tc)
 
     trace = [item for item in state.get("trace", []) if belongs(item)] if isinstance(state.get("trace"), list) else []
     all_evidence_ids = sorted(raw_evidence.keys()) if isinstance(raw_evidence, dict) else []

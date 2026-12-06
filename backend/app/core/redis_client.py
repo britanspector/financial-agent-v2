@@ -453,16 +453,15 @@ class CoordinationStore:
                     async def redis_iterator() -> AsyncIterator[dict[str, Any]]:
                         while True:
                             try:
-                                async for message in pubsub.listen():
-                                    if message.get("type") != "message":
+                                message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                                if message is None or message.get("type") != "message":
+                                    continue
+                                data = message.get("data")
+                                if isinstance(data, str):
+                                    try:
+                                        yield json.loads(data)
+                                    except json.JSONDecodeError:
                                         continue
-                                    data = message.get("data")
-                                    if isinstance(data, str):
-                                        try:
-                                            yield json.loads(data)
-                                        except json.JSONDecodeError:
-                                            continue
-                                return
                             except RedisError:
                                 if require_redis:
                                     raise

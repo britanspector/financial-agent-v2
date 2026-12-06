@@ -21,7 +21,7 @@ from app.db.models import AppUser, ChatSession, EvalCaseResult, EvalRun
 from app.db.session import AsyncSessionLocal
 from app.eval.judge import evaluate_case
 from app.eval.metrics import compute_metrics
-from app.eval.projector import project_current_turn
+from app.eval.projector import graph_tool_calls, project_current_turn
 from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
 from app.services.policy_service import DEFAULT_POLICIES
 
@@ -73,17 +73,6 @@ def _actual_route(state: dict[str, Any]) -> str:
     if state.get("validation_route") == "approval":
         return "approval:unknown"
     return "execute" if plan.get("tasks") or state.get("task_results") else "no_tool"
-
-
-def _tool_calls_from_state(state: dict[str, Any]) -> list[dict[str, Any]]:
-    results = state.get("task_results") or {}
-    if results:
-        return [
-            {"name": item.get("tool_name"), "arguments": item.get("arguments", {}), "status": item.get("status"), "result": item.get("data")}
-            for item in results.values()
-        ]
-    tasks = (state.get("plan") or {}).get("tasks") or state.get("validated_tasks") or []
-    return [{"name": item.get("tool_name"), "arguments": item.get("arguments", {}), "status": item.get("status")} for item in tasks]
 
 
 async def _role_user(session: AsyncSession, role: str, actor_user_id: int | None) -> AppUser:
@@ -184,14 +173,10 @@ async def _live_replay(
     )
     elapsed = round((time.perf_counter() - started) * 1000)
     usage = state.get("usage") or {}
-    answer = state.get("answer", "")
-    if not answer and state.get("interrupted"):
-        summary = (state.get("interrupt_payload") or {}).get("summary", "该操作已触发合规审批拦截，等待审批。")
-        answer = f"【已触发合规审批拦截】{summary}"
     return {
-        "answer": answer,
+        "answer": state.get("answer", ""),
         "actual_route": _actual_route(state),
-        "tool_calls": _tool_calls_from_state(state),
+        "tool_calls": graph_tool_calls(state),
         "evidence": state.get("evidence_map", {}),
         "latency_ms": max(elapsed, int(usage.get("latency_ms", 0) or 0)),
         "usage": usage,

@@ -96,7 +96,9 @@ export function ChatPanel({ isDeveloperMode, onNavigate, onApprovalChanged }: {
                   {!approval && <div className={cn("rounded-2xl", assistant ? "border border-slate-200 bg-white px-5 py-4 shadow-sm" : "bg-slate-800 px-4 py-3 text-white")}>
                     {assistant ? <MessageContent content={message.content} messageId={message.id} /> : <p className="whitespace-pre-wrap text-sm leading-6">{message.content}</p>}
                   </div>}
-                  {approval && <ApprovalInlineCard approval={approval} onNavigate={onNavigate} onApprovalChanged={onApprovalChanged} />}
+                  {approval && <ApprovalInlineCard approval={approval} onNavigate={onNavigate} onApprovalChanged={onApprovalChanged}>
+                    <MessageContent content={message.content} messageId={message.id} />
+                  </ApprovalInlineCard>}
                   {assistant && trace && trace.length > 0 && <div className="mt-2"><AgentTimeline nodes={trace} defaultOpen={false} isDeveloperMode={isDeveloperMode} /></div>}
                   {assistant && !approval && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     {stoppedByUser && <Badge variant="warning">已按要求停止生成（已保留已生成内容）</Badge>}

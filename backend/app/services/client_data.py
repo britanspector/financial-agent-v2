@@ -24,7 +24,13 @@ class DataResponse(BaseModel):
     total: int
 
 
-async def _rows(session: AsyncSession, table: str, client_id: str, *, start_date: date | None = None, end_date: date | None = None, limit: int = 100, offset: int = 0, date_column: str | None = None) -> DataResponse:
+SUITABILITY_FIELDS = (
+    "risk_tolerance_score", "investment_experience_years", "investment_horizon",
+    "liquidity_need_score", "max_allowed_product_risk_level", "margin_enabled",
+)
+
+
+async def _rows(session: AsyncSession, table: str, client_id: str, *, start_date: date | None = None, end_date: date | None = None, limit: int = 100, offset: int = 0, date_column: str | None = None, newest_first: bool = False) -> DataResponse:
     model = FIN_MODELS[table]
     identity_column = getattr(model, "user_id", None) or getattr(model, "account_id")
     filters = [identity_column == client_id]
@@ -34,21 +40,34 @@ async def _rows(session: AsyncSession, table: str, client_id: str, *, start_date
             filters.append(col >= start_date.isoformat())
         if end_date:
             filters.append(col <= end_date.isoformat())
-    result = await session.execute(select(model).where(and_(*filters)).offset(offset).limit(limit))
+    query = select(model).where(and_(*filters))
+    if newest_first and date_column:
+        query = query.order_by(getattr(model, date_column).desc().nulls_last(), model.id.desc())
+    result = await session.execute(query.offset(offset).limit(limit))
     records = [{c.name: getattr(row, c.name) for c in model.__table__.columns if c.name != "id"} for row in result.scalars()]
     total = len(records)
     return DataResponse(client_id=client_id, records=records, total=total)
 
 
-async def get_customer_context(session: AsyncSession, client_id: str) -> DataResponse:
+async def get_customer_context(session: AsyncSession, client_id: str, as_of: date | None = None) -> DataResponse:
     model = FIN_MODELS["users"]
     result = await session.execute(select(model).where(model.user_id == client_id).limit(1))
-    rows = list(result.scalars())
-    return DataResponse(client_id=client_id, records=[{c.name: getattr(r, c.name) for c in model.__table__.columns if c.name != "id"} for r in rows], total=len(rows))
+    records = [{c.name: getattr(r, c.name) for c in model.__table__.columns if c.name != "id"} for r in result.scalars()]
+    if records and as_of is not None:
+        profile = FIN_MODELS["query_base_info"]
+        snapshot = await session.scalar(
+            select(profile).where(profile.user_id == client_id, profile.snapshot_date <= as_of.isoformat())
+            .order_by(profile.snapshot_date.desc(), profile.id.desc()).limit(1)
+        )
+        records[0]["suitability_snapshot"] = (
+            {field: getattr(snapshot, field) for field in ("snapshot_date", *SUITABILITY_FIELDS)}
+            if snapshot is not None else None
+        )
+    return DataResponse(client_id=client_id, records=records, total=len(records))
 
 
 async def get_margin_account(session: AsyncSession, client_id: str, start_date: date | None = None, end_date: date | None = None, limit: int = 100, offset: int = 0) -> DataResponse:
-    return await _rows(session, "margin_daily", client_id, start_date=start_date, end_date=end_date, limit=limit, offset=offset, date_column="trade_date")
+    return await _rows(session, "margin_daily", client_id, start_date=start_date, end_date=end_date, limit=limit, offset=offset, date_column="trade_date", newest_first=True)
 
 
 async def get_portfolio_positions(session: AsyncSession, client_id: str, limit: int = 100, offset: int = 0) -> DataResponse:
@@ -104,8 +123,9 @@ class ClientDataService:
             return DataResponse(client_id=client_id, records=[], total=0)
         return DataResponse.model_validate(value)
 
-    async def get_customer_context(self, session: AsyncSession, client_id: str) -> DataResponse:
-        return await self._read(get_customer_context, session, client_id)
+    async def get_customer_context(self, session: AsyncSession, client_id: str, as_of: date | None = None) -> DataResponse:
+        params = (as_of,) if as_of is not None else ()
+        return await self._read(get_customer_context, session, client_id, *params)
 
     async def get_margin_account(
         self, session: AsyncSession, client_id: str, start_date: date | None = None,

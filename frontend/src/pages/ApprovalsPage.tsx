@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Clock3, LoaderCircle, RefreshCw, RotateCcw, ShieldCheck, XCircle } from "lucide-react";
 import { decideApproval, listApprovals, retryApproval, subscribeApprovalEvents } from "@/api/client";
+import { EvidenceCard } from "@/components/InspectorDrawer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { formatApprovalSummary, formatApprovalType, formatRole, formatToolName } from "@/lib/formatters";
@@ -185,6 +186,7 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
           const StatusIcon = meta.icon;
           const exec = executionMeta[item.execution_status] ?? executionMeta.idle;
           const tasks = item.arguments_json.tasks ?? [];
+          const evidence = Object.entries(item.arguments_json.evidence ?? {});
           return (
             <article key={item.id} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -215,6 +217,14 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
                     </div>
                   ))}
                 </div>
+              )}
+              {evidence.length > 0 && (
+                <details className="mt-4">
+                  <summary className="cursor-pointer text-sm font-medium text-slate-700">审批前核查证据（{evidence.length}）</summary>
+                  <div className="mt-2 grid gap-2">
+                    {evidence.map(([id, entry]) => <EvidenceCard key={id} id={id} evidence={entry} />)}
+                  </div>
+                </details>
               )}
               {item.status !== "pending" && (
                 <div className="mt-4 rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-600">

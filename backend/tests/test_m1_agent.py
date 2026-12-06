@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections import deque
 
 import pytest
@@ -6,10 +7,12 @@ from langgraph.checkpoint.memory import MemorySaver
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from app.agent.graph import FinancialAgentGraph
+from app.agent.graph import PLANNER_SYSTEM_PROMPT, WRITER_SYSTEM_PROMPT, FinancialAgentGraph
 from app.agent.llm import LLMUsage, StreamChunk
 from app.agent.rag_subgraph import RAGSubgraph
-from app.db.models import AppUser, Base, ChatSession
+from app.db.models import AppUser, Base, ChatSession, FIN_MODELS, UserMemory
+from app.eval.projector import project_current_turn
+from app.eval.runner import _live_replay
 from app.services.knowledge import Evidence, SearchResponse
 
 
@@ -18,12 +21,14 @@ class FakeLLM:
         self.responses = deque(json_responses)
         self.answer = answer
         self.json_calls = []
+        self.writer_calls = []
 
     async def chat_json(self, messages, *, model, temperature=0.0, response_format=None):
         self.json_calls.append({"messages": messages, "model": model})
         return self.responses.popleft(), LLMUsage(prompt_tokens=2, completion_tokens=1)
 
     async def chat_stream(self, messages, *, model, temperature=0.2):
+        self.writer_calls.append(messages)
         midpoint = max(1, len(self.answer) // 2)
         yield StreamChunk(delta=self.answer[:midpoint])
         yield StreamChunk(delta=self.answer[midpoint:])
@@ -119,7 +124,7 @@ async def test_main_graph_parallel_tools_citations_and_guard(db_context):
         return {"tool": name, "client_id": arguments["client_id"]}
 
     graph.tools.execute = execute
-    state = await graph.run("summarize", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="parallel")
+    state = await graph.run("Summarize syn-user-0001", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="parallel")
     assert max_active == 2
     assert state["answer"] == "Grounded answer [E1]."
     assert list(state["evidence_map"]) == ["E1", "E2"]
@@ -146,7 +151,7 @@ async def test_validator_schema_error_repairs_plan(db_context):
         return {"client_id": arguments["client_id"]}
 
     graph.tools.execute = execute
-    state = await graph.run("context", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="repair")
+    state = await graph.run("Profile for syn-user-0001", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="repair")
     assert state["repair_count"] == 1
     assert state["task_results"]["fixed"]["status"] == "success"
     assert sum(item["node"] == "planner" for item in state["trace"]) == 2
@@ -167,7 +172,7 @@ async def test_rbac_rejection_degrades_to_public_knowledge(db_context):
         {"decision": "SUFFICIENT", "reason": "public evidence available", "missing_evidence": []},
     ])
     graph = FinancialAgentGraph(llm=llm, knowledge=FakeKnowledge(), checkpointer=MemorySaver())
-    state = await graph.run("compare", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="rbac")
+    state = await graph.run("Compare syn-user-0050 with the business rules", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="rbac")
     assert state["interrupted"] is True
     approval_id = state["interrupt_payload"]["approval_id"]
     state = await graph.resume(
@@ -203,7 +208,139 @@ async def test_evidence_gate_replans_and_reuses_success(db_context):
         return {"client_id": arguments["client_id"]}
 
     graph.tools.execute = execute
-    state = await graph.run("context", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="replan")
+    state = await graph.run("Profile for syn-user-0001", session_id=chat.id, user=user, session=session, retrieval_mode="bm25", thread_id="replan")
     assert executions == 1
     assert state["replan_count"] == 1
     assert state["task_results"]["context"]["reused"] is True
+
+
+async def test_static_prefix_and_dated_suitability_evidence(db_context):
+    session, user, chat = db_context
+    client_id = "syn-user-0001"
+    session.add_all([
+        FIN_MODELS["users"](user_id=client_id, risk_level="R3"),
+        FIN_MODELS["query_base_info"](user_id=client_id, snapshot_date="2026-01-01", margin_enabled=0),
+        FIN_MODELS["query_base_info"](user_id=client_id, snapshot_date="2026-02-01", margin_enabled=1),
+    ])
+    await session.commit()
+
+    class Policies:
+        async def get_map(self, session):
+            raise AssertionError("Prompt construction must not read runtime thresholds")
+
+    plan = {"decision": "execute", "tasks": [
+        {"task_id": "profile", "tool_name": "get_customer_context", "arguments": {"client_id": client_id}},
+    ]}
+    llm = FakeLLM([plan, {"decision": "SUFFICIENT", "reason": "profile loaded"}] * 2)
+    graph = FinancialAgentGraph(llm=llm, policy_service=Policies())
+    for index, (as_of, expected_permission) in enumerate([("2026-01-06", 0), ("2026-02-08", 1)]):
+        state = await graph.run(f"复核客户 {client_id} 的适当性", session_id=chat.id, user=user, session=session,
+                                thread_id=f"suitability-{index}", current_date=as_of)
+        assert llm.json_calls[index * 2]["messages"][0]["content"] == PLANNER_SYSTEM_PROMPT
+        assert llm.writer_calls[index][0]["content"] == WRITER_SYSTEM_PROMPT
+        writer_input = json.loads(llm.writer_calls[index][-1]["content"])
+        assert writer_input["evidence_map"] == state["evidence_map"]
+        snapshot = state["evidence_map"]["E1"]["content"]["records"][0]["suitability_snapshot"]
+        assert snapshot["margin_enabled"] == expected_permission
+        assert snapshot["investment_experience_years"] is None
+        assert "investment_experience_years" in writer_input["missing_suitability_fields"]["E1"]
+        assert all(text not in str(llm.writer_calls[index]) for text in ("145%", "130%", "50%"))
+
+
+@pytest.mark.parametrize(("scope", "decision"), [
+    (None, "no_tool"), (None, "execute"), (None, "clarify"), ("out_of_scope", "execute"),
+])
+async def test_scope_precedes_client_clarification_and_memory(db_context, scope, decision):
+    session, user, chat = db_context
+    watched_id = "syn-user-1234"
+    session.add(UserMemory(user_id=user.id, category="watched_entity", content=f"关注以下客户\n{watched_id}"))
+    await session.commit()
+    llm = FakeLLM([{
+        "decision": decision,
+        "scope": scope,
+        "direct_reply": "我的服务范围是证券金融。" if decision == "no_tool" else "请补充客户编号。",
+        "tasks": [{"task_id": "guess", "tool_name": "get_customer_context", "arguments": {"client_id": watched_id}}],
+    }, {"scope": "out_of_scope"}])
+    graph = FinancialAgentGraph(llm=llm)
+    state = await graph.run("请把我的厨房食谱改写成儿童故事。", session_id=chat.id, user=user, session=session)
+    assert state["plan"]["decision"] == "no_tool"
+    assert state["task_results"] == {}
+    assert watched_id not in str(llm.json_calls[0]["messages"])
+    assert "证券" in state["answer"]
+    assert "客户编号" not in state["answer"] and watched_id not in state["answer"]
+
+
+async def test_financial_request_with_unknown_client_still_asks_for_confirmation(db_context):
+    session, user, chat = db_context
+    llm = FakeLLM([{"decision": "execute", "scope": "in_scope", "tasks": [
+        {"task_id": "guess", "tool_name": "get_margin_account", "arguments": {"client_id": "syn-user-0001"}},
+    ]}, {"scope": "in_scope"}])
+    graph = FinancialAgentGraph(llm=llm)
+    state = await graph.run("请核查这个客户的最新两融风险。", session_id=chat.id, user=user, session=session)
+    assert state["plan"]["decision"] == "clarify"
+    assert state["answer"] == "请提供目标客户编号。"
+    assert state["task_results"] == {}
+
+
+async def test_live_replay_projects_pending_risk_action_and_authorized_context(db_context):
+    session, user, _ = db_context
+    client_id = user.allowed_client_ids[0]
+    session.add_all([
+        FIN_MODELS["users"](user_id=client_id, risk_level="R3"),
+        FIN_MODELS["margin_daily"](user_id=client_id, trade_date="2026-01-02", maintenance_margin_ratio=1.71),
+    ])
+    await session.commit()
+    llm = FakeLLM([{"decision": "execute", "tasks": [
+        {"task_id": "risk", "tool_name": "create_risk_alert_ticket", "arguments": {
+            "client_id": client_id, "alert_type": "margin_warning", "title": "跟踪担保风险", "detail": "请合规团队复核",
+        }},
+    ]}])
+    case = {"case_id": "pending-risk", "role": "advisor", "query": f"替 {client_id} 提交两融风险工单", "query_timestamp": "2026-03-01T10:00:00"}
+    replay = await _live_replay(session, case, run_id=1, graph=FinancialAgentGraph(llm=llm), actor_user_id=user.id)
+    projection = project_current_turn(replay, query=case["query"], query_timestamp=case["query_timestamp"])
+    assert projection["actual_route"] == "approval:risk_action"
+    assert "status=pending" in projection["answer"] and "批准前尚未创建风险预警工单" in projection["answer"]
+    assert "171% [E2]" in projection["answer"]
+    assert set(projection["evidence"]) == {"E1", "E2"}
+    assert {call["name"]: call["status"] for call in projection["tool_calls"]} == {
+        "get_customer_context": "success", "get_margin_account": "success", "create_risk_alert_ticket": "needs_approval",
+    }
+
+
+async def test_approval_preparation_respects_permissions_and_dependencies(db_context):
+    session, user, chat = db_context
+    assigned, unassigned = user.allowed_client_ids[0], "syn-user-0050"
+    tasks = [
+        {"task_id": "profile", "tool_name": "get_customer_context", "arguments": {"client_id": assigned}},
+        {"task_id": "margin", "tool_name": "get_margin_account", "arguments": {"client_id": assigned},
+         "dependencies": ["profile"]},
+        {"task_id": "private", "tool_name": "get_customer_context", "arguments": {"client_id": unassigned}},
+        {"task_id": "ticket", "tool_name": "create_risk_alert_ticket", "arguments": {
+            "client_id": assigned, "alert_type": "margin_warning", "title": "跟踪两融风险", "detail": "待复核",
+        }, "dependencies": ["margin"]},
+        {"task_id": "after-ticket", "tool_name": "get_portfolio_positions", "arguments": {"client_id": assigned},
+         "dependencies": ["ticket"]},
+    ]
+    llm = FakeLLM([{"decision": "execute", "tasks": tasks}, {"decision": "SUFFICIENT", "reason": "reviewed"}])
+    graph = FinancialAgentGraph(llm=llm)
+    executed = []
+
+    async def execute(name, arguments, **kwargs):
+        executed.append((name, arguments["client_id"]))
+        return {"client_id": arguments["client_id"], "records": [], "total": 0}
+
+    graph.tools.execute = execute
+    state = await graph.run(f"对比 {assigned} 与 {unassigned} 的客户风险，并为 {assigned} 提交两融预警",
+                            session_id=chat.id, user=user, session=session, thread_id="mixed-approval")
+    assert executed == [("get_customer_context", assigned), ("get_margin_account", assigned)]
+    assert state["interrupted"] and state["trace"][-2]["node"] == "prepare_approval"
+    assert set(project_current_turn(state, query_timestamp="2026-03-01")["evidence"]) == {"E1", "E2"}
+    assert {task["task_id"] for task in state["interrupt_payload"]["tasks"]} == {"ticket", "private"}
+    assert unassigned not in state["answer"]
+
+    completed = await graph.resume("mixed-approval", {"decision": "rejected", "approval_id": state["interrupt_payload"]["approval_id"]},
+                                   user=user, session=session)
+    assert completed["task_results"]["ticket"]["status"] == "rejected_by_approver"
+    assert completed["task_results"]["after-ticket"]["status"] == "skipped_dependency"
+    assert completed["evidence_map"] == state["evidence_map"]
+    assert len(executed) == 2

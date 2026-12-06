@@ -50,40 +50,61 @@ async def bootstrap(
     async def risk_summary(db: AsyncSession):
         values = await policy_service.get_map(db)
         threshold = values["margin_warning_ratio"]
+        conc_threshold = values["concentration_warning_weight"]
         tickets = select(func.count()).select_from(RiskAlertTicket).where(RiskAlertTicket.status == "open")
-        margin = FIN_MODELS["margin_daily"]
-        client_query = select(margin.user_id).where(margin.user_id.is_not(None)).distinct()
         if not global_access:
             tickets = tickets.where(RiskAlertTicket.client_id.in_(allowed_clients))
-            client_query = client_query.where(margin.user_id.in_(allowed_clients))
         open_count = await db.scalar(tickets)
-        candidates = client_query.subquery()
-        latest_ratio = (
-            select(margin.maintenance_margin_ratio)
-            .where(margin.user_id == candidates.c.user_id, margin.trade_date.is_not(None))
-            .order_by(margin.trade_date.desc(), margin.id.desc())
-            .limit(1).correlate(candidates).scalar_subquery()
-        )
-        below_warning = await db.scalar(select(func.count()).select_from(candidates).where(latest_ratio < threshold))
-        position = FIN_MODELS["stock_position"]
-        latest_positions = (
-            select(position.user_id, func.max(position.snapshot_date).label("snapshot_date"))
-            .where(position.user_id.is_not(None), position.snapshot_date.is_not(None))
-            .group_by(position.user_id)
-        )
-        if not global_access:
-            latest_positions = latest_positions.where(position.user_id.in_(allowed_clients))
-        latest = latest_positions.subquery()
-        high_concentration = await db.scalar(
-            select(func.count(position.user_id.distinct()))
-            .join(latest, and_(position.user_id == latest.c.user_id, position.snapshot_date == latest.c.snapshot_date))
-            .where(position.weight >= values["concentration_warning_weight"])
-        )
+
+        async def _compute_portfolio_alerts() -> dict[str, int]:
+            margin = FIN_MODELS["margin_daily"]
+            client_query = select(margin.user_id).where(margin.user_id.is_not(None)).distinct()
+            if not global_access:
+                client_query = client_query.where(margin.user_id.in_(allowed_clients))
+            candidates = client_query.subquery()
+            latest_ratio = (
+                select(margin.maintenance_margin_ratio)
+                .where(margin.user_id == candidates.c.user_id, margin.trade_date.is_not(None))
+                .order_by(margin.trade_date.desc(), margin.id.desc())
+                .limit(1).correlate(candidates).scalar_subquery()
+            )
+            below = int(await db.scalar(select(func.count()).select_from(candidates).where(latest_ratio < threshold)) or 0)
+            position = FIN_MODELS["stock_position"]
+            latest_positions = (
+                select(position.user_id, func.max(position.snapshot_date).label("snapshot_date"))
+                .where(position.user_id.is_not(None), position.snapshot_date.is_not(None))
+                .group_by(position.user_id)
+            )
+            if not global_access:
+                latest_positions = latest_positions.where(position.user_id.in_(allowed_clients))
+            latest = latest_positions.subquery()
+            high_conc = int(
+                await db.scalar(
+                    select(func.count(position.user_id.distinct()))
+                    .join(latest, and_(position.user_id == latest.c.user_id, position.snapshot_date == latest.c.snapshot_date))
+                    .where(position.weight >= conc_threshold)
+                )
+                or 0
+            )
+            return {"below_warning": below, "high_concentration": high_conc}
+
+        client_cache = getattr(request.app.state, "client_cache", None)
+        if client_cache is not None and not isinstance(db.get_bind(), type(None)) and db.get_bind().dialect.name == "postgresql":
+            scope_key = "global" if global_access else f"user:{user_id}:{len(allowed_clients)}"
+            cache_key = f"workbench:risk_agg:{scope_key}:{threshold:g}:{conc_threshold:g}"
+            agg, _ = await client_cache.get_or_load(
+                cache_key,
+                _compute_portfolio_alerts,
+                ttl_seconds=int(values.get("client_cache_ttl_seconds", 60)),
+                null_ttl_seconds=15,
+            )
+        else:
+            agg = await _compute_portfolio_alerts()
         return {
             "open_risk_alert_tickets_count": open_count,
-            "clients_below_margin_warning_count": below_warning,
+            "clients_below_margin_warning_count": agg["below_warning"],
             "margin_warning_ratio": threshold,
-            "high_concentration_clients": high_concentration,
+            "high_concentration_clients": agg["high_concentration"],
         }
 
     async def eval_summary(db: AsyncSession):

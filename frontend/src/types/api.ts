@@ -401,7 +401,7 @@ export interface ApprovalItem {
   session_id: number | null;
   approval_type: ApprovalType;
   tool_name: string;
-  arguments_json: { tasks: ApprovalTask[] };
+  arguments_json: { tasks: ApprovalTask[]; evidence?: EvidenceMap };
   summary: string;
   approver_id: number | null;
   approver_username: string | null;
@@ -516,7 +516,12 @@ export interface NodeStartEvent { type: "node_start"; node: string }
 export interface NodeEndEvent extends Omit<TraceNode, "node"> { type: "node_end"; node: string; duration_ms: number }
 export interface TokenEvent { type: "token"; delta: string }
 export interface EvidenceEvent { type: "evidence"; evidence: EvidenceMap }
-export interface ApprovalRequiredEvent extends PendingApprovalPayload { type: "approval_required"; message_id: number }
+export interface ApprovalRequiredEvent extends PendingApprovalPayload {
+  type: "approval_required";
+  message_id: number;
+  answer?: string;
+  evidence?: EvidenceMap;
+}
 export interface DoneEvent {
   type: "done";
   run_id?: string;

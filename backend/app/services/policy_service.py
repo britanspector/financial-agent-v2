@@ -38,6 +38,7 @@ class PolicyDefault:
 
 
 DEFAULT_POLICIES = {
+    # Internal workbench controls. Regulatory and contractual thresholds come from source evidence.
     "margin_warning_ratio": PolicyDefault(1.45, "risk", 1.05, 3.0, "维持担保比例预警线（如 1.45 表示 145%）"),
     "margin_liquidation_ratio": PolicyDefault(1.30, "risk", 1.0, 2.5, "维持担保比例平仓线（如 1.30 表示 130%）"),
     "concentration_warning_weight": PolicyDefault(0.50, "risk", 0.1, 1.0, "单一/重仓集中度预警阈值"),

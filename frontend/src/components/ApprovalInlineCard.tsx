@@ -22,10 +22,11 @@ const execLabels: Record<ApprovalExecutionStatus, string> = {
   failed: "后台续跑异常 · 待合规补偿重试",
 };
 
-export function ApprovalInlineCard({ approval, onNavigate, onApprovalChanged }: {
+export function ApprovalInlineCard({ approval, onNavigate, onApprovalChanged, children }: {
   approval: PendingApprovalPayload & { status: ApprovalStatus };
   onNavigate: (view: "approvals") => void;
   onApprovalChanged?: () => void | Promise<void>;
+  children?: React.ReactNode;
 }) {
   const user = useAuthStore((state) => state.user);
   const refreshActiveSession = useChatStore((state) => state.refreshActiveSession);
@@ -104,6 +105,7 @@ export function ApprovalInlineCard({ approval, onNavigate, onApprovalChanged }: 
       </div>
       <div className="space-y-4 px-5 py-4">
         <p className="text-sm leading-6 text-slate-700">{formatApprovalSummary(approval.approval_type, approval.summary, approval.client_id)}</p>
+        {status === "pending" && children}
         <div className="flex flex-wrap gap-2">
           {approval.client_id && <Badge>客户 {approval.client_id}</Badge>}
           {approval.tasks.map((task) => <Badge key={task.task_id} variant="info">{formatToolName(task.tool_name)}</Badge>)}

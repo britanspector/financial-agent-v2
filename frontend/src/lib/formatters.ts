@@ -141,6 +141,8 @@ function rowsFor(tool: string, data: Record<string, JsonValue>): BusinessEvidenc
   const definitions: Array<[string, string[], ("percent" | "money" | "flag")?]> = tool === "get_customer_context" ? [
     ["客户编号", ["client_id", "user_id"]], ["客户代称", ["name_alias"]], ["风险等级", ["risk_level"]],
     ["客户层级", ["customer_tier"]], ["投资经验", ["investment_experience_years"]], ["最高适配产品风险", ["max_allowed_product_risk_level"]],
+    ["画像快照日期", ["snapshot_date"]], ["风险承受能力评分", ["risk_tolerance_score"]],
+    ["投资期限", ["investment_horizon"]], ["流动性需求评分", ["liquidity_need_score"]],
     ["两融权限", ["margin_enabled"], "flag"],
   ] : tool === "get_margin_account" ? [
     ["客户编号", ["client_id", "user_id"]], ["数据日期", ["trade_date", "snapshot_date"]], ["维持担保比例", ["maintenance_margin_ratio"], "percent"],
@@ -160,7 +162,7 @@ function rowsFor(tool: string, data: Record<string, JsonValue>): BusinessEvidenc
   ] : tool === "get_market_snapshot" || tool === "get_market_history" ? [
     ["证券代码", ["ts_code", "symbol"]], ["交易日期", ["trade_date"]], ["收盘价", ["close"]], ["涨跌幅", ["pct_chg"], "percent"], ["成交额", ["amount"]],
   ] : [["记录数量", ["total"]]];
-  const merged = { ...data, ...latest };
+  const merged = { ...data, ...latest, ...record(latest.suitability_snapshot) };
   return definitions.map(([label, keys, kind]) => row(merged, label, keys, kind)).filter((item): item is BusinessEvidenceRow => item !== null);
 }
 

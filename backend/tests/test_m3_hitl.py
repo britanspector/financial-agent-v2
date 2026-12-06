@@ -257,7 +257,8 @@ async def test_rejection_gracefully_keeps_public_task(hitl_client):
 
 
 @pytest.mark.asyncio
-async def test_risk_action_approval_creates_real_ticket(hitl_client):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_risk_action_approval_creates_real_ticket(hitl_client, stream):
     client, llm, advisor, compliance = hitl_client
     llm.responses.extend([
         {
@@ -280,17 +281,32 @@ async def test_risk_action_approval_creates_real_ticket(hitl_client):
         },
         {"decision": "SUFFICIENT", "reason": "工单已创建", "missing_evidence": []},
     ])
-    llm.answer = "风险预警工单已创建 [E1]。"
+    llm.answer = "风险预警工单已创建 [E3]。"
     paused = await client.post(
-        "/api/chat",
+        "/api/chat/stream" if stream else "/api/chat",
         json={"message": "为 syn-user-0001 创建两融风险预警工单"},
         headers=advisor,
     )
     assert paused.status_code == 200
-    body = paused.json()
+    if stream:
+        events = _events(paused.text)
+        body = next(data for event, data in events if event == "done")
+        approval = next(data for event, data in events if event == "approval_required")
+        assert approval["answer"] == body["answer"]
+        assert approval["evidence"] == body["evidence"]
+    else:
+        body = paused.json()
+        approval = body["pending_approval"]
     assert body["status"] == "pending_approval"
-    assert body["pending_approval"]["approval_type"] == "risk_action"
-    approval_id = body["pending_approval"]["approval_id"]
+    assert approval["approval_type"] == "risk_action"
+    approval_id = approval["approval_id"]
+    assert approval["status"] == "pending"
+    assert f"approval_id={approval_id}" in body["answer"]
+    assert "批准前尚未创建风险预警工单" in body["answer"]
+    assert "[E1]" in body["answer"] and "[E2]" in body["answer"]
+    assert (await client.get("/api/risk-tickets", headers=advisor)).json() == []
+    approval = (await client.get(f"/api/approvals/{approval_id}", headers=compliance)).json()
+    assert approval["arguments_json"]["evidence"] == body["evidence"]
 
     decided = await client.post(
         f"/api/approvals/{approval_id}/decide?wait=true",
@@ -298,7 +314,9 @@ async def test_risk_action_approval_creates_real_ticket(hitl_client):
         headers=compliance,
     )
     assert decided.status_code == 200
-    evidence = decided.json()["evidence"]["E1"]["content"]
+    completed_evidence = decided.json()["evidence"]
+    assert {key: completed_evidence[key] for key in body["evidence"]} == body["evidence"]
+    evidence = completed_evidence["E3"]["content"]
     assert evidence["ticket_no"].startswith("RISK-")
     assert evidence["status"] == "open"
 
