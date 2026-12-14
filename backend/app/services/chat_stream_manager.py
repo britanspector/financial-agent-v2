@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.graph import FinancialAgentGraph
 from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import AppUser, ChatMessage
-
+from app.services.observability import TraceCollector
+from app.services.policy_service import PolicyService
 from app.services.sse import with_heartbeats
 
 MemoryScheduler = Callable[[int, int, str, str], None]
@@ -74,6 +75,7 @@ class ChatStreamManager:
         coordination: CoordinationStore,
         session_factory: async_sessionmaker[AsyncSession],
         memory_scheduler: MemoryScheduler | None = None,
+        policy_service: PolicyService | None = None,
     ) -> str:
         run_id = uuid4().hex[:16]
         handle = _RunHandle(run_id=run_id, session_id=session_id, user_id=user.id)
@@ -136,20 +138,32 @@ class ChatStreamManager:
 
             final_status = "completed"
             final_persisted = False
+            collector = TraceCollector(
+                "chat_stream", "financial_agent.run", user=user, session_id=session_id,
+                thread_id=thread_id, input_preview=message, metadata={"stream_run_id": run_id},
+                capture_payloads=False,
+            )
+            saved_id: int | None = None
             try:
                 if handle.stop_event.is_set() or await coordination.get_stream_meta(_stop_key(run_id), require_redis=True):
                     raise asyncio.CancelledError()
                 async with session_factory() as run_session:
-                    state = await graph.run(
-                        message,
-                        session_id=session_id,
-                        user=user,
-                        session=run_session,
-                        retrieval_mode=retrieval_mode,  # type: ignore[arg-type]
-                        thread_id=thread_id,
-                        token_callback=token_callback,
-                        event_callback=event_callback,
+                    await collector.load_capture_policy(
+                        run_session, policy_service or getattr(graph, "policy_service", None),
                     )
+                    with collector.activate():
+                        state = await graph.run(
+                            message,
+                            session_id=session_id,
+                            user=user,
+                            session=run_session,
+                            retrieval_mode=retrieval_mode,  # type: ignore[arg-type]
+                            thread_id=thread_id,
+                            token_callback=token_callback,
+                            event_callback=event_callback,
+                        )
+                    collector.apply_state(state)
+                    state["trace_id"] = collector.trace_id
                     remote_stop = await coordination.get_stream_meta(_stop_key(run_id), require_redis=True)
                     if remote_stop or handle.stop_event.is_set():
                         raise asyncio.CancelledError()
@@ -160,16 +174,20 @@ class ChatStreamManager:
                     except asyncio.CancelledError:
                         assistant = await persist
                     final_persisted = True
+                    saved_id = assistant.id
+                    final_status = collector.status
+                    await collector.persist(session_factory, message_id=saved_id)
                     if state.get("interrupted"):
-                        final_status = "pending_approval"
                         interrupt_payload = state.get("interrupt_payload", {})
                         await _emit("approval_required", {
                             **interrupt_payload,
+                            "trace_id": collector.trace_id,
                             "message_id": assistant.id,
                             "answer": assistant.content,
                             "evidence": state.get("evidence_map", {}),
                         })
                         await _emit("done", {
+                            "trace_id": collector.trace_id,
                             "run_id": run_id,
                             "session_id": session_id,
                             "message_id": assistant.id,
@@ -188,6 +206,7 @@ class ChatStreamManager:
                             memory_scheduler(user.id, session_id, message, assistant.content)
                         await _emit("evidence", {"evidence": state.get("evidence_map", {})})
                         await _emit("done", {
+                            "trace_id": collector.trace_id,
                             "run_id": run_id,
                             "session_id": session_id,
                             "message_id": assistant.id,
@@ -206,15 +225,15 @@ class ChatStreamManager:
                     return
                 final_status = "stopped_by_user"
                 partial_text = "".join(handle.partial_tokens).strip()
-                saved_id: int | None = None
+                content = partial_text or "（已按用户请求停止生成）"
                 try:
                     async with session_factory() as stop_session:
-                        content = partial_text or "（已按用户请求停止生成）"
                         row = ChatMessage(
                             session_id=session_id,
                             role="assistant",
                             content=content,
                             metadata_json={
+                                "trace_id": collector.trace_id,
                                 "status": "stopped_by_user",
                                 "stopped_by_user": True,
                                 "evidence": {},
@@ -232,11 +251,15 @@ class ChatStreamManager:
                         saved_id = row.id
                 except Exception:
                     saved_id = None
+                collector.status = final_status
+                collector.output_preview = content
+                await collector.persist(session_factory, message_id=saved_id)
                 await _emit("done", {
+                    "trace_id": collector.trace_id,
                     "run_id": run_id,
                     "session_id": session_id,
                     "message_id": saved_id,
-                    "answer": partial_text or "（已按用户请求停止生成）",
+                    "answer": content,
                     "evidence": {},
                     "trace": handle.live_trace,
                     "usage": {},
@@ -248,9 +271,13 @@ class ChatStreamManager:
                 })
             except Exception as exc:
                 final_status = "error"
+                if not final_persisted:
+                    collector.fail(exc)
+                    collector.output_preview = "".join(handle.partial_tokens)
+                    await collector.persist(session_factory, message_id=saved_id)
                 msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 try:
-                    await _emit("error", {"run_id": run_id, "message": msg})
+                    await _emit("error", {"run_id": run_id, "message": msg, "trace_id": collector.trace_id})
                 except CoordinationUnavailableError:
                     pass
             finally:
@@ -399,6 +426,7 @@ async def _save_assistant_message(session: AsyncSession, session_id: int, state:
     approval = approval if isinstance(approval, dict) else {}
     approval_id = approval.get("approval_id")
     metadata = {
+        "trace_id": state.get("trace_id"),
         "evidence": state.get("evidence_map", {}),
         "trace": state.get("trace", []),
         "usage": state.get("usage", {}),

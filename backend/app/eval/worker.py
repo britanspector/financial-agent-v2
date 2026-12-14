@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
@@ -15,7 +16,8 @@ from app.agent.llm import LLMClient, QwenLLMClient
 from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import EvalCaseResult, EvalRun
 from app.eval.metrics import compute_metrics
-from app.eval.runner import _apply_metrics, evaluate_single_case
+from app.eval.runner import _apply_metrics, complete_case_trace, evaluate_single_case, start_case_trace
+from app.services.observability import trace_span
 from app.services.policy_service import PolicyService
 
 
@@ -294,19 +296,27 @@ class EvalRunWorker:
                         return
 
                 case_row: EvalCaseResult
+                collector = None
                 try:
                     async with session_factory() as exec_session:
-                        case_row = await evaluate_single_case(
-                            exec_session,
-                            run_id=run_id,
-                            case=case,
-                            version_tag=version_tag,
-                            mode=mode,
-                            actor_user_id=actor_user_id,
-                            live_graph=live_graph,
-                            judge_llm=judge_llm,
+                        collector = await start_case_trace(
+                            exec_session, run_id=run_id, case=case, version_tag=version_tag, mode=mode,
+                            actor_user_id=actor_user_id, policies=policies,
                         )
+                        with collector.activate() if collector else nullcontext(), trace_span("eval.case"):
+                            case_row = await evaluate_single_case(
+                                exec_session,
+                                run_id=run_id,
+                                case=case,
+                                version_tag=version_tag,
+                                mode=mode,
+                                actor_user_id=actor_user_id,
+                                live_graph=live_graph,
+                                judge_llm=judge_llm,
+                            )
                 except Exception as exc:
+                    if collector is not None:
+                        collector.fail(exc)
                     case_row = EvalCaseResult(
                         run_id=run_id,
                         case_id=case["case_id"],
@@ -332,12 +342,16 @@ class EvalRunWorker:
                         trace_json=[],
                         llm_calls_json=[],
                     )
+                if collector is not None:
+                    complete_case_trace(collector, case_row)
 
                 # Per-case independent transaction persistence & incremental metrics update.
                 async with write_lock:
                     async with session_factory() as persist_session:
                         persist_session.add(case_row)
                         await persist_session.flush()
+                        if collector is not None:
+                            await collector.persist(persist_session, eval_case_result_id=case_row.id)
                         all_rows = list((await persist_session.execute(
                             select(EvalCaseResult)
                             .where(EvalCaseResult.run_id == run_id)

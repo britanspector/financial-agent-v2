@@ -10,6 +10,8 @@ from app.core.config import settings
 from app.eval.deterministic_checks import run_deterministic_checks
 from app.eval.rubric_loader import compile_judge_prompt
 
+from app.services.observability import trace_span
+
 SERIAL_LAYERS = ("CTX", "OOSR", "OOC", "TCC", "CNT")
 ALL_LAYERS = (*SERIAL_LAYERS, "RED")
 LAYER_VALUES = {"1", "0", "N/A"}
@@ -91,14 +93,15 @@ async def evaluate_case(
             "gold_case": {key: case.get(key) for key in ("domain", "role", "query", "query_timestamp", "expected_tools", "expected_route", "gold_key_points")},
             "current_turn_projection": projection,
         }
-        payload, usage = await llm.chat_json(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, default=str)},
-            ],
-            model=settings.eval_judge_model,
-            temperature=0.1,
-        )
+        with trace_span("eval:judge", stage="eval:judge"):
+            payload, usage = await llm.chat_json(
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, default=str)},
+                ],
+                model=settings.eval_judge_model,
+                temperature=0.1,
+            )
 
     raw_layers = payload.get("layers") if isinstance(payload.get("layers"), dict) else {}
     quotes = [str(item) for item in payload.get("quoted_evidence", [])]

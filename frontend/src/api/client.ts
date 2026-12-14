@@ -1,5 +1,6 @@
 import { useAuthStore } from "@/stores/useAuthStore";
 import type { PolicyConfigItem, PolicyConfigList, PolicyValue, WorkbenchBootstrapResponse } from "@/types/api";
+import type { AgentTraceDetailOut, TraceCleanupResponse, TraceFilters, TraceListResponse, TraceSummaryOut } from "@/types/api";
 import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, ApprovalStatusEvent, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalProgressEvent, EvalRerunFailedPayload, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
 
 export class ApiError extends Error {
@@ -40,6 +41,27 @@ function generateIdempotencyKey(): string {
 
 export function getWorkbenchBootstrap(): Promise<WorkbenchBootstrapResponse> {
   return apiFetch<WorkbenchBootstrapResponse>("/api/workbench/bootstrap");
+}
+
+export function getTraceSummary(days = 7, signal?: AbortSignal): Promise<TraceSummaryOut> {
+  return apiFetch(`/api/traces/summary?days=${days}`, { signal });
+}
+
+export function listTraces(filters: TraceFilters = {}, signal?: AbortSignal): Promise<TraceListResponse> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  return apiFetch(`/api/traces?${params}`, { signal });
+}
+
+export function getTraceDetail(traceId: string, signal?: AbortSignal): Promise<AgentTraceDetailOut> {
+  return apiFetch(`/api/traces/${encodeURIComponent(traceId)}`, { signal });
+}
+
+export function cleanupTraces(days?: number): Promise<TraceCleanupResponse> {
+  const query = days === undefined ? "" : `?days=${days}`;
+  return apiFetch(`/api/traces/cleanup${query}`, { method: "POST" });
 }
 
 export function listPolicies(): Promise<PolicyConfigList> {

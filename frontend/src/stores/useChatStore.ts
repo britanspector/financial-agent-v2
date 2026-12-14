@@ -128,12 +128,13 @@ function createStreamProcessor(
     } else if (event.type === "approval_required") {
       receivedTerminal = true;
       batcher.flushNow();
-      const { type: _type, message_id, answer, evidence: approvalEvidence, ...payload } = event;
+      const { type: _type, message_id, trace_id, answer, evidence: approvalEvidence, ...payload } = event;
       pendingApproval = payload;
       const assistant: ChatMessage = {
         id: message_id, role: "assistant", content: answer ?? payload.summary,
         metadata_json: {
           status: "pending_approval",
+          trace_id,
           approval_id: payload.approval_id,
           approval: { ...payload, status: "pending" },
           evidence: approvalEvidence,
@@ -154,6 +155,7 @@ function createStreamProcessor(
           content: event.answer ?? item.content,
           metadata_json: {
             ...item.metadata_json,
+            trace_id: event.trace_id ?? item.metadata_json.trace_id,
             evidence: event.evidence ?? evidence,
             trace: event.trace ?? item.metadata_json.trace,
             usage: event.usage,
@@ -175,6 +177,7 @@ function createStreamProcessor(
         content: finalContent,
         metadata_json: {
           status: event.status,
+          trace_id: event.trace_id,
           stopped_by_user: event.status === "stopped_by_user",
           evidence: event.evidence ?? evidence,
           trace: event.trace ?? get().liveNodes.map(({ status: _status, ...node }) => node),

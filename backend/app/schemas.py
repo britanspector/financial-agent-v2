@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class UserOut(BaseModel):
@@ -58,6 +58,7 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     session_id: int
     message_id: int
+    trace_id: str | None = None
     answer: str
     evidence: dict[str, Any]
     trace: list[dict[str, Any]]
@@ -216,6 +217,7 @@ class EvalRerunFailedCreate(BaseModel):
 class EvalCaseResultOut(BaseModel):
     id: int
     run_id: int
+    trace_id: str | None = None
     case_id: str
     domain: str
     query: str
@@ -241,6 +243,119 @@ class EvalCaseResultOut(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class _TraceTimestampOut(BaseModel):
+    started_at: datetime
+    ended_at: datetime | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("started_at", "ended_at", "created_at", check_fields=False)
+    @classmethod
+    def utc_timestamp(cls, value: datetime | None) -> datetime | None:
+        return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+class AgentTraceOut(_TraceTimestampOut):
+    id: int
+    trace_id: str
+    source: str
+    status: str
+    name: str
+    session_id: int | None
+    message_id: int | None
+    eval_run_id: int | None
+    eval_case_result_id: int | None
+    approval_request_id: int | None
+    thread_id: str | None
+    user_id: int | None
+    username: str | None
+    user_role: str | None
+    input_preview: str
+    output_preview: str
+    total_latency_ms: int
+    llm_latency_ms: int
+    llm_call_count: int
+    fallback_count: int
+    guard_flag_count: int
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int
+    cache_hit_rate: float
+    models_used_json: list[str]
+    tags_json: list[str]
+    metadata_json: dict[str, Any]
+    error_message: str | None
+    created_at: datetime
+
+
+class AgentObservationOut(_TraceTimestampOut):
+    id: int
+    observation_id: str
+    trace_id: str
+    parent_observation_id: str | None
+    obs_type: str
+    name: str
+    stage: str | None
+    level: str
+    status: str
+    sequence: int
+    start_offset_ms: int
+    duration_ms: int
+    model: str | None
+    requested_model: str | None
+    is_fallback: bool
+    attempt_index: int
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int
+    input_json: Any = None
+    output_json: Any = None
+    metadata_json: dict[str, Any]
+    error_message: str | None
+
+
+class AgentTraceDetailOut(AgentTraceOut):
+    observations: list[AgentObservationOut]
+
+
+class TraceListResponse(BaseModel):
+    total: int
+    items: list[AgentTraceOut]
+
+
+class TraceDailyOut(BaseModel):
+    date: str
+    count: int
+    error_count: int
+    avg_latency_ms: float
+    prompt_tokens: int
+
+
+class TraceSummaryOut(BaseModel):
+    total_traces: int
+    error_traces: int
+    error_rate: float
+    fallback_traces: int
+    fallback_rate: float
+    avg_latency_ms: float
+    p50_latency_ms: float
+    p95_latency_ms: float
+    total_prompt_tokens: int
+    total_completion_tokens: int
+    total_cached_tokens: int
+    cache_hit_rate: float
+    by_source: dict[str, int]
+    by_status: dict[str, int]
+    by_model: dict[str, int]
+    daily_series: list[TraceDailyOut]
+
+
+class TraceCleanupResponse(BaseModel):
+    deleted_traces: int
+    deleted_observations: int
+    retention_days: int
 
 
 class EvalRunOut(BaseModel):

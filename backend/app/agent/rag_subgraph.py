@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.agent.llm import LLMClient, LLMUsage
 from app.core.config import settings
 from app.services.knowledge import Evidence, KnowledgeService, RetrievalMode, SearchResponse
+from app.services.observability import trace_span
 
 
 class RelevanceGrade(BaseModel):
@@ -61,61 +62,63 @@ class RAGSubgraph:
         self.graph = builder.compile()
 
     async def _retrieve(self, state: RAGState) -> dict[str, Any]:
-        response = await self.knowledge.asearch(
-            state["query"],
-            top_k=5,
-            source_type=state.get("source_type"),
-            mode=state.get("retrieval_mode_requested", "auto"),
-        )
-        return {
-            "chunks": [item.model_dump(mode="json") for item in response.results],
-            "retrieval_mode": response.mode,
-            "low_confidence": bool(response.retrieval_details.get("low_confidence", False)),
-            "attempts": state.get("attempts", 0) + 1,
-            "queries_tried": [*state.get("queries_tried", []), state["query"]],
-        }
+        with trace_span("rag:retrieve", stage="rag:retrieve", input_data={"query": state.get("query")}):
+            response = await self.knowledge.asearch(
+                state["query"],
+                top_k=5,
+                source_type=state.get("source_type"),
+                mode=state.get("retrieval_mode_requested", "auto"),
+            )
+            return {
+                "chunks": [item.model_dump(mode="json") for item in response.results],
+                "retrieval_mode": response.mode,
+                "low_confidence": bool(response.retrieval_details.get("low_confidence", False)),
+                "attempts": state.get("attempts", 0) + 1,
+                "queries_tried": [*state.get("queries_tried", []), state["query"]],
+            }
 
     async def _grade(self, state: RAGState) -> dict[str, Any]:
-        excerpts = [
-            {"chunk_id": chunk["chunk_id"], "title": chunk["title"], "content": chunk["content"]}
-            for chunk in state.get("chunks", [])
-        ]
-        attempt = state.get("attempts", 1)
-        # On the final allowed attempt with zero relevant chunks, fail fast without wasting an LLM call.
-        if not excerpts and attempt >= 2:
-            return {
-                "sufficient": False,
-                "grade_reason": "no_relevant_chunks_above_confidence_threshold",
-                "suggested_query": None,
+        with trace_span("rag:grade_relevance", stage="rag:grade_relevance", input_data={"query": state.get("query")}):
+            excerpts = [
+                {"chunk_id": chunk["chunk_id"], "title": chunk["title"], "content": chunk["content"]}
+                for chunk in state.get("chunks", [])
+            ]
+            attempt = state.get("attempts", 1)
+            # On the final allowed attempt with zero relevant chunks, fail fast without wasting an LLM call.
+            if not excerpts and attempt >= 2:
+                return {
+                    "sufficient": False,
+                    "grade_reason": "no_relevant_chunks_above_confidence_threshold",
+                    "suggested_query": None,
+                }
+            payload, usage = await self.llm.chat_json(
+                [
+                    {"role": "system", "content": "Judge whether the evidence sufficiently addresses the query. Return JSON with sufficient (bool), reason (str), suggested_query (str or null). If evidence is already reasonably relevant to the domain topic, set sufficient=true rather than over-rewriting."},
+                    {"role": "user", "content": str({"query": state["original_query"], "current_query": state["query"], "low_confidence": state.get("low_confidence", False), "evidence": excerpts})},
+                ],
+                model=settings.qwen_fast_model,
+                temperature=0.0,
+            )
+            grade = RelevanceGrade.model_validate(payload)
+            total = LLMUsage.model_validate(state.get("usage", {})) + usage
+            source_type = state.get("source_type") or "all"
+            call = {
+                "stage": "rag_grade",
+                "stage_label": f"RAG 相关性评估 ({source_type} · 第{attempt}轮)",
+                "model": settings.qwen_fast_model,
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "cache_hit_rate": round(usage.cached_tokens / usage.prompt_tokens, 4) if usage.prompt_tokens else 0.0,
+                "latency_ms": usage.latency_ms,
             }
-        payload, usage = await self.llm.chat_json(
-            [
-                {"role": "system", "content": "Judge whether the evidence sufficiently addresses the query. Return JSON with sufficient (bool), reason (str), suggested_query (str or null). If evidence is already reasonably relevant to the domain topic, set sufficient=true rather than over-rewriting."},
-                {"role": "user", "content": str({"query": state["original_query"], "current_query": state["query"], "low_confidence": state.get("low_confidence", False), "evidence": excerpts})},
-            ],
-            model=settings.qwen_fast_model,
-            temperature=0.0,
-        )
-        grade = RelevanceGrade.model_validate(payload)
-        total = LLMUsage.model_validate(state.get("usage", {})) + usage
-        source_type = state.get("source_type") or "all"
-        call = {
-            "stage": "rag_grade",
-            "stage_label": f"RAG 相关性评估 ({source_type} · 第{attempt}轮)",
-            "model": settings.qwen_fast_model,
-            "prompt_tokens": usage.prompt_tokens,
-            "completion_tokens": usage.completion_tokens,
-            "cached_tokens": usage.cached_tokens,
-            "cache_hit_rate": round(usage.cached_tokens / usage.prompt_tokens, 4) if usage.prompt_tokens else 0.0,
-            "latency_ms": usage.latency_ms,
-        }
-        return {
-            "sufficient": grade.sufficient,
-            "grade_reason": grade.reason,
-            "suggested_query": grade.suggested_query,
-            "usage": total.model_dump(),
-            "llm_calls": [*state.get("llm_calls", []), call],
-        }
+            return {
+                "sufficient": grade.sufficient,
+                "grade_reason": grade.reason,
+                "suggested_query": grade.suggested_query,
+                "usage": total.model_dump(),
+                "llm_calls": [*state.get("llm_calls", []), call],
+            }
 
     @staticmethod
     def _next_query(state: RAGState) -> str:
@@ -135,7 +138,8 @@ class RAGSubgraph:
 
     @classmethod
     async def _rewrite(cls, state: RAGState) -> dict[str, Any]:
-        return {"query": cls._next_query(state)}
+        with trace_span("rag:rewrite_query", stage="rag:rewrite_query", input_data={"query": state.get("query")}):
+            return {"query": cls._next_query(state)}
 
     async def run(
         self,

@@ -7,12 +7,15 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any, Protocol
 
 import httpx
 from pydantic import BaseModel
 
 from app.core.config import settings
+from app.db.models import AgentObservation
+from app.services.observability import MAX_TEXT, get_active_collector
 
 _TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)
 _FALLBACK_STATUS_CODES = {403, 429, 500, 502, 503, 504}
@@ -83,6 +86,8 @@ class QwenLLMClient:
     ) -> tuple[dict[str, Any], LLMUsage]:
         started = time.perf_counter()
         candidates = [model, *[m for m in settings.fallback_model_list if m != model]]
+        collector = get_active_collector()
+        attempt_index = 0
         last_error: Exception | None = None
         for idx, candidate_model in enumerate(candidates):
             payload: dict[str, Any] = {
@@ -97,12 +102,24 @@ class QwenLLMClient:
             elif temperature == 0.0:
                 payload["temperature"] = 0.0
             for transient_attempt in range(2):
+                attempt_index += 1
+                generation = collector.generation(
+                    "chat_json", requested_model=model, model=candidate_model, is_fallback=idx > 0,
+                    attempt_index=attempt_index, input_data={**payload, "temperature": payload.get("temperature")},
+                ) if collector else nullcontext()
                 try:
-                    body = await self._post(payload)
-                    content = _message_text(body["choices"][0]["message"].get("content", ""))
-                    parsed = _extract_json(content)
-                    usage = _usage(body.get("usage", {}), started)
-                    return parsed, usage
+                    with generation as observation:
+                        body = await self._post(payload)
+                        usage = _usage(body.get("usage", {}), started)
+                        if observation is not None:
+                            _record_usage(observation, usage)
+                        content = _message_text(body["choices"][0]["message"].get("content", ""))
+                        if observation is not None and collector.capture_payloads:
+                            observation.output_json = {"raw": content}
+                        parsed = _extract_json(content)
+                        if observation is not None and collector.capture_payloads:
+                            observation.output_json = {"raw": content, "parsed": parsed}
+                        return parsed, usage
                 except _TRANSIENT_ERRORS as exc:
                     last_error = exc
                     if transient_attempt == 0:
@@ -131,8 +148,9 @@ class QwenLLMClient:
         model: str,
         temperature: float = 0.2,
     ) -> AsyncIterator[StreamChunk]:
-        self._require_key()
         candidates = [model, *[m for m in settings.fallback_model_list if m != model]]
+        collector = get_active_collector()
+        attempt_index = 0
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         started = time.perf_counter()
         last_error: Exception | None = None
@@ -147,33 +165,50 @@ class QwenLLMClient:
             if not candidate_model.startswith("kimi-"):
                 payload["temperature"] = temperature
             emitted_any = False
-            last_usage: dict[str, Any] = {}
             for transient_attempt in range(2):
-                owned: httpx.AsyncClient | None = None
+                attempt_index += 1
+                generation = collector.generation(
+                    "chat_stream", requested_model=model, model=candidate_model, is_fallback=idx > 0,
+                    attempt_index=attempt_index, input_data={
+                        **payload, "temperature": payload.get("temperature"), "response_format": None,
+                    },
+                ) if collector else nullcontext()
                 try:
-                    if self.client is not None:
-                        context = self.client.stream("POST", self.url, headers=headers, json=payload, timeout=self.timeout)
-                    else:
-                        owned = httpx.AsyncClient(trust_env=False, timeout=self.timeout)
-                        context = owned.stream("POST", self.url, headers=headers, json=payload)
-                    async with context as response:
-                        response.raise_for_status()
-                        async for line in response.aiter_lines():
-                            if not line.startswith("data:"):
-                                continue
-                            data = line[5:].strip()
-                            if not data or data == "[DONE]":
-                                continue
-                            item = json.loads(data)
-                            if item.get("usage"):
-                                last_usage = item["usage"]
-                            choices = item.get("choices") or []
-                            if choices:
-                                delta = _message_text(choices[0].get("delta", {}).get("content", ""))
-                                if delta:
-                                    emitted_any = True
-                                    yield StreamChunk(delta=delta)
-                    yield StreamChunk(usage=_usage(last_usage, started), done=True)
+                    with generation as observation:
+                        raw_parts: list[str] = []
+                        remaining = 2 * MAX_TEXT if collector and collector.capture_payloads else 0
+                        usage = LLMUsage()
+                        try:
+                            self._require_key()
+                            async with self._stream_response(headers, payload) as response:
+                                response.raise_for_status()
+                                async for line in response.aiter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    data = line[5:].strip()
+                                    if not data or data == "[DONE]":
+                                        continue
+                                    item = json.loads(data)
+                                    if item.get("usage"):
+                                        usage = _usage(item["usage"], started)
+                                    choices = item.get("choices") or []
+                                    if choices:
+                                        delta = _message_text(choices[0].get("delta", {}).get("content", ""))
+                                        if delta:
+                                            if remaining:
+                                                raw_parts.append(delta[:remaining])
+                                                remaining = max(0, remaining - len(delta))
+                                            emitted_any = True
+                                            yield StreamChunk(delta=delta)
+                        finally:
+                            if observation is not None:
+                                _record_usage(observation, usage)
+                                if raw_parts:
+                                    observation.output_json = {"raw": "".join(raw_parts)}
+                    yield StreamChunk(
+                        usage=usage.model_copy(update={"latency_ms": round((time.perf_counter() - started) * 1000)}),
+                        done=True,
+                    )
                     return
                 except _TRANSIENT_ERRORS as exc:
                     last_error = exc
@@ -190,11 +225,18 @@ class QwenLLMClient:
                     if not emitted_any and exc.response.status_code in _FALLBACK_STATUS_CODES and idx + 1 < len(candidates):
                         break
                     raise
-                finally:
-                    if owned is not None:
-                        await owned.aclose()
         assert last_error is not None
         raise last_error
+
+    @asynccontextmanager
+    async def _stream_response(self, headers: dict[str, str], payload: dict[str, Any]):
+        if self.client is not None:
+            async with self.client.stream("POST", self.url, headers=headers, json=payload, timeout=self.timeout) as response:
+                yield response
+        else:
+            async with httpx.AsyncClient(trust_env=False, timeout=self.timeout) as client:
+                async with client.stream("POST", self.url, headers=headers, json=payload) as response:
+                    yield response
 
     async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_key()
@@ -216,6 +258,12 @@ class QwenLLMClient:
     def _require_key(self) -> None:
         if not self.api_key:
             raise RuntimeError("QWEN_API_KEY is required for LLM calls")
+
+
+def _record_usage(observation: AgentObservation, usage: LLMUsage) -> None:
+    observation.prompt_tokens = usage.prompt_tokens
+    observation.completion_tokens = usage.completion_tokens
+    observation.cached_tokens = usage.cached_tokens
 
 
 def _message_text(value: Any) -> str:

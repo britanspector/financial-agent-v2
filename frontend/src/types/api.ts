@@ -116,6 +116,7 @@ export interface EvalRunOut {
 }
 
 export interface EvalCaseResultOut {
+  trace_id?: string | null;
   id: number;
   run_id: number;
   case_id: string;
@@ -200,7 +201,7 @@ export interface TokenResponse { access_token: string; token_type: string; user:
 export interface Session { id: number; title: string; created_at: string; updated_at: string }
 
 export type PolicyValue = number | boolean | string;
-export type PolicyCategory = "risk" | "cache" | "eval";
+export type PolicyCategory = "risk" | "cache" | "eval" | "observability";
 
 export interface PolicyConfigItem {
   key: string;
@@ -467,6 +468,7 @@ export interface RiskAlertTicketItem {
 }
 
 export interface MessageMetadata {
+  trace_id?: string | null;
   evidence?: EvidenceMap;
   trace?: TraceNode[];
   usage?: Partial<Usage>;
@@ -517,6 +519,7 @@ export interface NodeEndEvent extends Omit<TraceNode, "node"> { type: "node_end"
 export interface TokenEvent { type: "token"; delta: string }
 export interface EvidenceEvent { type: "evidence"; evidence: EvidenceMap }
 export interface ApprovalRequiredEvent extends PendingApprovalPayload {
+  trace_id?: string | null;
   type: "approval_required";
   message_id: number;
   answer?: string;
@@ -527,6 +530,7 @@ export interface DoneEvent {
   run_id?: string;
   session_id: number;
   message_id: number | null;
+  trace_id?: string | null;
   answer?: string;
   evidence?: EvidenceMap;
   trace?: TraceStep[];
@@ -537,5 +541,113 @@ export interface DoneEvent {
   trace_edges?: TraceEdge[];
   status: "completed" | "pending_approval" | "stopped_by_user";
 }
-export interface ErrorEvent { type: "error"; run_id?: string; message: string }
+export interface ErrorEvent { type: "error"; run_id?: string; trace_id?: string | null; message: string }
 export type ChatStreamEvent = SessionInfoEvent | NodeStartEvent | NodeEndEvent | TokenEvent | EvidenceEvent | ApprovalRequiredEvent | DoneEvent | ErrorEvent;
+
+export type TraceSource = "chat" | "chat_stream" | "approval_resume" | "eval";
+export type TraceStatus = "running" | "completed" | "pending_approval" | "stopped_by_user" | "error";
+
+export interface AgentTraceOut {
+  id: number;
+  trace_id: string;
+  source: TraceSource;
+  status: TraceStatus;
+  name: string;
+  session_id: number | null;
+  message_id: number | null;
+  eval_run_id: number | null;
+  eval_case_result_id: number | null;
+  approval_request_id: number | null;
+  thread_id: string | null;
+  user_id: number | null;
+  username: string | null;
+  user_role: UserRole | null;
+  input_preview: string;
+  output_preview: string;
+  total_latency_ms: number;
+  llm_latency_ms: number;
+  llm_call_count: number;
+  fallback_count: number;
+  guard_flag_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_hit_rate: number;
+  models_used_json: string[];
+  tags_json: string[];
+  metadata_json: Record<string, JsonValue>;
+  error_message: string | null;
+  started_at: string;
+  ended_at: string | null;
+  created_at: string;
+}
+
+export interface AgentObservationOut {
+  id: number;
+  observation_id: string;
+  trace_id: string;
+  parent_observation_id: string | null;
+  obs_type: "span" | "generation" | "event";
+  name: string;
+  stage: string | null;
+  level: "DEFAULT" | "WARNING" | "ERROR";
+  status: "ok" | "error" | "fallback" | "interrupted";
+  sequence: number;
+  start_offset_ms: number;
+  duration_ms: number;
+  model: string | null;
+  requested_model: string | null;
+  is_fallback: boolean;
+  attempt_index: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  input_json: JsonValue;
+  output_json: JsonValue;
+  metadata_json: Record<string, JsonValue>;
+  error_message: string | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface AgentTraceDetailOut extends AgentTraceOut {
+  observations: AgentObservationOut[];
+}
+
+export interface TraceListResponse { total: number; items: AgentTraceOut[] }
+
+export interface TraceSummaryOut {
+  total_traces: number;
+  error_traces: number;
+  error_rate: number;
+  fallback_traces: number;
+  fallback_rate: number;
+  avg_latency_ms: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_cached_tokens: number;
+  cache_hit_rate: number;
+  by_source: Record<string, number>;
+  by_status: Record<string, number>;
+  by_model: Record<string, number>;
+  daily_series: { date: string; count: number; error_count: number; avg_latency_ms: number; prompt_tokens: number }[];
+}
+
+export interface TraceCleanupResponse { deleted_traces: number; deleted_observations: number; retention_days: number }
+
+export interface TraceFilters {
+  source?: TraceSource;
+  status?: TraceStatus;
+  user_role?: UserRole;
+  model?: string;
+  has_fallback?: boolean;
+  has_error?: boolean;
+  has_guard_flags?: boolean;
+  search?: string;
+  min_latency_ms?: number;
+  days?: number;
+  limit?: number;
+  offset?: number;
+}

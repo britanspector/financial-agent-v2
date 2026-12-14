@@ -31,7 +31,7 @@ export function EvidenceCard({ id, evidence, active, isDeveloperMode, anchorId }
   );
 }
 
-export function InspectorDrawer({ isDeveloperMode }: { isDeveloperMode: boolean }) {
+export function InspectorDrawer({ isDeveloperMode, onOpenTrace }: { isDeveloperMode: boolean; onOpenTrace?: (traceId: string) => void }) {
   const { drawerTab, setDrawer, messages, selectedMessageId, activeEvidenceId } = useChatStore();
   const selected = useMemo(() => {
     const assistant = messages.filter((message) => message.role === "assistant");
@@ -39,6 +39,7 @@ export function InspectorDrawer({ isDeveloperMode }: { isDeveloperMode: boolean 
   }, [messages, selectedMessageId]);
   const metadata = selected?.metadata_json;
   const evidence = Object.entries(metadata?.evidence ?? {}).sort(([a], [b]) => Number(a.slice(1)) - Number(b.slice(1)));
+  const traceId = metadata?.trace_id;
   const activeTab: DrawerTab = isDeveloperMode ? drawerTab : "evidence";
 
   useEffect(() => {
@@ -48,6 +49,9 @@ export function InspectorDrawer({ isDeveloperMode }: { isDeveloperMode: boolean 
   return (
     <aside className={cn("flex min-h-0 shrink-0 flex-col border-l border-slate-200 bg-slate-50", isDeveloperMode ? "w-[460px] xl:w-[500px]" : "w-[380px]")}>
       <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3"><div><h2 className="text-sm font-semibold text-slate-800">{isDeveloperMode ? "Inspector" : "证据溯源"}</h2><p className="text-xs text-slate-400">{isDeveloperMode ? "业务证据与运行观测" : "查看结论所依据的业务数据与规则"}</p></div><Button variant="ghost" size="icon" aria-label="关闭检查器" onClick={() => setDrawer(false)}><X className="size-4" /></Button></div>
+      {isDeveloperMode && traceId && onOpenTrace && <div className="border-b border-slate-100 bg-white px-4 py-2">
+        <Button size="sm" variant="outline" onClick={() => onOpenTrace(traceId)}>查看完整 Trace</Button>
+      </div>}
       {isDeveloperMode && <div className="grid grid-cols-3 border-b border-slate-200 bg-white px-2 pt-1">{([{ id: "evidence", label: "证据溯源" }, { id: "graph", label: "执行状态图" }, { id: "budget", label: "预算与耗时分析" }] as const).map((tab) => <button key={tab.id} type="button" onClick={() => setDrawer(true, tab.id)} className={cn("border-b-2 px-1 py-2.5 text-xs font-medium transition", activeTab === tab.id ? "border-teal-600 text-teal-700" : "border-transparent text-slate-500 hover:text-slate-800")}>{tab.label}</button>)}</div>}
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {activeTab === "evidence" && <div className="space-y-3"><div className="mb-4 flex items-center justify-between"><p className="text-xs text-slate-500">{selected ? `消息 #${selected.id}` : "尚未选择回答"}</p><Badge>{evidence.length} 条证据</Badge></div>

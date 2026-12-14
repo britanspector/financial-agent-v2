@@ -12,12 +12,13 @@ import { AuditLogPage } from "@/pages/AuditLogPage";
 import { EvalDashboardPage } from "@/pages/EvalDashboardPage";
 import { MemoriesPage } from "@/pages/MemoriesPage";
 import { PoliciesPage } from "@/pages/PoliciesPage";
+import { TracesPage } from "@/pages/TracesPage";
 import { RiskTicketsPage } from "@/pages/RiskTicketsPage";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useChatStore } from "@/stores/useChatStore";
 import type { PolicyConfigItem, RetrievalMode, UserRole, WorkbenchBootstrapResponse } from "@/types/api";
 
-type WorkspaceView = "chat" | "memories" | "approvals" | "audit" | "risk" | "eval" | "policies";
+type WorkspaceView = "chat" | "memories" | "approvals" | "audit" | "risk" | "eval" | "policies" | "traces";
 
 function defaultViewForRole(role?: UserRole): WorkspaceView {
   if (role === "compliance") return "approvals";
@@ -28,17 +29,21 @@ function defaultViewForRole(role?: UserRole): WorkspaceView {
 function allowedViewsForRole(role?: UserRole): Set<WorkspaceView> {
   if (role === "advisor") return new Set(["chat", "memories", "approvals"]);
   if (role === "compliance") return new Set(["approvals", "audit", "risk", "chat", "memories", "policies"]);
-  return new Set(["eval", "chat", "approvals", "audit", "risk", "memories", "policies"]);
+  if (role === "admin") return new Set(["eval", "chat", "approvals", "audit", "risk", "memories", "policies", "traces"]);
+  return new Set(["chat"]);
 }
 
 export function WorkbenchPage() {
   const { user, logout } = useAuthStore();
   const { loadSessions, hydrateSessions, reset, retrievalMode, setRetrievalMode, drawerOpen, setDrawer } = useChatStore();
   const [activeView, setActiveView] = useState<WorkspaceView>(() => defaultViewForRole(user?.role));
+  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const [linkedCase, setLinkedCase] = useState<{ runId: number; caseResultId: number | null }>();
   const [devModeEnabled, setDevModeEnabled] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
   const [policies, setPolicies] = useState<PolicyConfigItem[]>([]);
   const evalConcurrency = policies.find((item) => item.key === "eval_max_concurrency")?.value;
+  const traceRetention = policies.find((item) => item.key === "trace_retention_days")?.value;
   const [bootstrapStats, setBootstrapStats] = useState<Pick<WorkbenchBootstrapResponse, "stage_timings_ms" | "runtime_stats">>();
   const initialRequest = useRef<{ key: string; promise: Promise<WorkbenchBootstrapResponse> } | null>(null);
   const workspaceKey = user ? `${user.id}:${user.role}` : null;
@@ -61,6 +66,8 @@ export function WorkbenchPage() {
       if (initialRequest.current) reset();
       setPendingCount(0);
       setPolicies([]);
+      setSelectedTraceId(null);
+      setLinkedCase(undefined);
       setBootstrapStats(undefined);
       initialRequest.current = { key: workspaceKey, promise: getWorkbenchBootstrap() };
     }
@@ -111,6 +118,21 @@ export function WorkbenchPage() {
     logout();
   }
 
+  function openTrace(traceId: string) {
+    if (user?.role !== "admin") return;
+    setSelectedTraceId(traceId);
+    setActiveView("traces");
+  }
+
+  async function openTraceSession(sessionId: number, messageId: number | null) {
+    setActiveView("chat");
+    await useChatStore.getState().selectSession(sessionId);
+    const chat = useChatStore.getState();
+    if (messageId !== null && chat.activeSessionId === sessionId && chat.messages.some((message) => message.id === messageId)) {
+      chat.inspectMessage(messageId, "graph");
+    }
+  }
+
   if (!user) return null;
 
   const portalTitle =
@@ -151,6 +173,7 @@ export function WorkbenchPage() {
             { id: "memories", label: "长期记忆" },
           ];
 
+  if (user.role === "admin") nav.splice(1, 0, { id: "traces", label: "观测中心" });
   if (user.role !== "advisor") nav.push({ id: "policies", label: "策略配置" });
 
   return (
@@ -184,7 +207,10 @@ export function WorkbenchPage() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveView(item.id)}
+                onClick={() => {
+                  if (item.id === "eval" && activeView !== "eval") setLinkedCase(undefined);
+                  setActiveView(item.id);
+                }}
                 className={cn(
                   "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium",
                   activeView === item.id ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100",
@@ -253,7 +279,7 @@ export function WorkbenchPage() {
               onNavigate={setActiveView}
               onApprovalChanged={refreshPending}
             />
-            {drawerOpen && <InspectorDrawer isDeveloperMode={isDeveloperMode} />}
+            {drawerOpen && <InspectorDrawer isDeveloperMode={isDeveloperMode} onOpenTrace={user.role === "admin" ? openTrace : undefined} />}
           </>
         )}
         {activeView === "approvals" && <ApprovalsPage onPendingCount={setPendingCount} />}
@@ -261,7 +287,15 @@ export function WorkbenchPage() {
         {activeView === "audit" && user.role !== "advisor" && <AuditLogPage isDeveloperMode={isDeveloperMode} />}
         {activeView === "risk" && user.role !== "advisor" && <RiskTicketsPage />}
         {activeView === "eval" && user.role === "admin" && (
-          <EvalDashboardPage defaultConcurrency={typeof evalConcurrency === "number" ? evalConcurrency : undefined} />
+          <EvalDashboardPage defaultConcurrency={typeof evalConcurrency === "number" ? evalConcurrency : undefined}
+            onOpenTrace={openTrace} linkedCase={linkedCase} />
+        )}
+        {activeView === "traces" && user.role === "admin" && (
+          <TracesPage selectedTraceId={selectedTraceId} onSelectTrace={setSelectedTraceId}
+            retentionDays={typeof traceRetention === "number" ? traceRetention : undefined}
+            canOpenSession={(id) => useChatStore.getState().sessions.some((session) => session.id === id)}
+            onOpenSession={(id, messageId) => void openTraceSession(id, messageId)}
+            onOpenEval={(runId, caseResultId) => { setLinkedCase({ runId, caseResultId }); setActiveView("eval"); }} />
         )}
         {activeView === "policies" && user.role !== "advisor" && (
           <PoliciesPage

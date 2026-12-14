@@ -8,6 +8,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
@@ -40,6 +41,7 @@ from app.services.cache_service import SingleflightCache
 from app.services.client_data import SUITABILITY_FIELDS, ClientDataService
 from app.services.knowledge import KnowledgeService
 from app.services.market_data import MarketDataService
+from app.services.observability import TraceCollector, get_active_collector, trace_span
 from app.services.policy_service import PolicyService
 
 TokenCallback = Callable[[str], Awaitable[None] | None]
@@ -196,6 +198,7 @@ class FinancialAgentGraph:
             self.rag, market_data=market_data, client_data=ClientDataService(client_cache, policy_service),
         )
         self.recent_turn_limit = recent_turn_limit
+        self.policy_service = policy_service
         builder = StateGraph(AgentState)
         builder.add_node("load_context", self._node("load_context", self._load_context))
         builder.add_node("planner", self._node("planner", self._planner))
@@ -230,15 +233,21 @@ class FinancialAgentGraph:
         async def wrapped(state: AgentState) -> dict[str, Any]:
             started = time.perf_counter()
             await self._emit("node_start", name, {})
-            try:
-                result = await function(state)
-            except GraphInterrupt:
-                raise
-            except Exception as exc:
-                duration_ms = round((time.perf_counter() - started) * 1000)
-                msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-                await self._emit("node_end", name, {"duration_ms": duration_ms, "error": msg})
-                raise
+            with trace_span(name, stage=name):
+                collector = get_active_collector()
+                try:
+                    result = await function(state)
+                except GraphInterrupt:
+                    if collector is not None:
+                        collector.event("hitl_interrupt", level="WARNING")
+                    raise
+                except Exception as exc:
+                    duration_ms = round((time.perf_counter() - started) * 1000)
+                    msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    await self._emit("node_end", name, {"duration_ms": duration_ms, "error": msg})
+                    raise
+                if collector is not None and name == "post_guard" and result.get("guard_flags"):
+                    collector.event("post_guard_flags", level="WARNING", metadata={"flags": result["guard_flags"]})
             duration_ms = round((time.perf_counter() - started) * 1000)
             summary = _summarize_node(name, result)
             if isinstance(result.get("trace"), list) and result["trace"]:
@@ -310,15 +319,10 @@ class FinancialAgentGraph:
             "_last_node": "START",
             "guard_flags": [],
         }
-        token = _runtime.set(AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback))
-        try:
-            result = await self.graph.ainvoke(
-                initial,
-                config={"configurable": {"thread_id": initial["thread_id"]}},
-            )
-            return _with_interrupt_marker(result)
-        finally:
-            _runtime.reset(token)
+        return await self._invoke(
+            initial, thread_id=initial["thread_id"], source="chat", name="financial_agent.run",
+            runtime=AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback),
+        )
 
     async def resume(
         self,
@@ -337,15 +341,42 @@ class FinancialAgentGraph:
                 validate_risk_ticket_approval(
                     (approval.arguments_json or {}).get("tasks", []), resume_payload.get("edited_arguments"),
                 )
-        token = _runtime.set(AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback))
-        try:
-            result = await self.graph.ainvoke(
-                Command(resume=resume_payload),
-                config={"configurable": {"thread_id": thread_id}},
+        return await self._invoke(
+            Command(resume=resume_payload), thread_id=thread_id, source="approval_resume", name="financial_agent.resume",
+            runtime=AgentRuntime(session=session, user=user, token_callback=token_callback, event_callback=event_callback),
+        )
+
+    async def _invoke(
+        self, inputs: AgentState | Command, *, thread_id: str, source: str, name: str, runtime: AgentRuntime,
+    ) -> AgentState:
+        collector = get_active_collector()
+        owns_trace = collector is None
+        if collector is None:
+            initial = inputs if isinstance(inputs, dict) else {}
+            collector = await TraceCollector.start(
+                source, name, session=runtime.session, policy_service=self.policy_service,
+                user=runtime.user, thread_id=thread_id, session_id=initial.get("session_id"),
+                input_preview=initial.get("message", ""),
             )
-            return _with_interrupt_marker(result)
+        collector.attach_user(runtime.user)
+        token = _runtime.set(runtime)
+        try:
+            with collector.activate() if owns_trace else nullcontext(), collector.span(name):
+                result = await self.graph.ainvoke(inputs, config={"configurable": {"thread_id": thread_id}})
+                state = _with_interrupt_marker(result)
+                collector.apply_state(state)
+                state["trace_id"] = collector.trace_id
+                return state
+        except asyncio.CancelledError:
+            collector.status = "stopped_by_user"
+            raise
+        except Exception as exc:
+            collector.fail(exc)
+            raise
         finally:
             _runtime.reset(token)
+            if owns_trace:
+                await collector.persist(runtime.session)
 
     async def _load_context(self, state: AgentState) -> dict[str, Any]:
         runtime = _require_runtime()
@@ -934,7 +965,11 @@ class FinancialAgentGraph:
                         approval_request_id=state.get("approval_context", {}).get("approval_id"),
                         task_key=task["task_id"],
                     )
-                data = await self.tools.execute(task["tool_name"], task["arguments"], **kwargs)
+                with trace_span(
+                    f"tool:{task['tool_name']}", stage="tool", input_data=task["arguments"],
+                    metadata={"task_id": task["task_id"], "attempt_index": attempt + 1},
+                ):
+                    data = await self.tools.execute(task["tool_name"], task["arguments"], **kwargs)
                 return {
                     "task_id": task["task_id"],
                     "tool_name": task["tool_name"],
@@ -1072,19 +1107,21 @@ class FinancialAgentGraph:
         if state.get("stable_context_message"):
             messages.append({"role": "system", "content": state["stable_context_message"]})
         messages.append({"role": "user", "content": json.dumps(prompt, ensure_ascii=False, default=str)})
-        async for chunk in self.llm.chat_stream(
+        stream = self.llm.chat_stream(
             messages,
             model=settings.qwen_writer_model,
             temperature=0.2,
-        ):
-            if chunk.delta:
-                answer_parts.append(chunk.delta)
-                runtime = _require_runtime()
-                if runtime.token_callback:
-                    await _maybe_await(runtime.token_callback(chunk.delta))
-            if chunk.usage:
-                total = total + chunk.usage
-                writer_usage = writer_usage + chunk.usage
+        )
+        async with aclosing(stream) if hasattr(stream, "aclose") else nullcontext(stream):
+            async for chunk in stream:
+                if chunk.delta:
+                    answer_parts.append(chunk.delta)
+                    runtime = _require_runtime()
+                    if runtime.token_callback:
+                        await _maybe_await(runtime.token_callback(chunk.delta))
+                if chunk.usage:
+                    total = total + chunk.usage
+                    writer_usage = writer_usage + chunk.usage
         calls = _append_llm_call(
             state.get("llm_calls", []),
             _llm_call("writer", "答案生成", settings.qwen_writer_model, writer_usage),

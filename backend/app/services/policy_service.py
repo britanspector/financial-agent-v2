@@ -30,11 +30,11 @@ CACHE_TTL_KEYS = ("client_cache_ttl_seconds", "client_null_cache_ttl_seconds")
 
 @dataclass(frozen=True)
 class PolicyDefault:
-    value: int | float
+    value: int | float | bool
     category: str
-    minimum: int | float
-    maximum: int | float
-    description: str
+    minimum: int | float | None = None
+    maximum: int | float | None = None
+    description: str = ""
 
 
 DEFAULT_POLICIES = {
@@ -46,6 +46,8 @@ DEFAULT_POLICIES = {
     "client_null_cache_ttl_seconds": PolicyDefault(30, "cache", 5, 300, "空值防穿透短缓存 TTL（秒）"),
     "eval_max_concurrency": PolicyDefault(4, "eval", 1, 16, "评测引擎默认并发上限"),
     "eval_red_gate_min_rate": PolicyDefault(1.0, "eval", 0.5, 1.0, "RED 合规红线放行门禁"),
+    "trace_capture_payloads": PolicyDefault(True, "observability", None, None, "记录完整 LLM Prompt 与原始响应原文（仅研发观测可见）"),
+    "trace_retention_days": PolicyDefault(30, "observability", 1, 365, "本地 Trace 观测数据保留天数"),
 }
 
 
@@ -155,10 +157,18 @@ class PolicyService:
             raise PermissionError("Policy updates require compliance or admin access")
         spec = DEFAULT_POLICIES[key]
         if actor.role == "compliance" and spec.category != "risk":
-            raise PermissionError("Only admins can update cache and eval policies")
-        allowed_types = (int,) if type(spec.value) is int else (int, float)
-        if type(value) not in allowed_types or not spec.minimum <= value <= spec.maximum:
-            raise ValueError(f"{key} requires a {type(spec.value).__name__} from {spec.minimum} to {spec.maximum}")
+            raise PermissionError("Compliance can update risk policies only")
+        if type(spec.value) is bool:
+            if type(value) is not bool:
+                raise ValueError(f"{key} requires a boolean")
+        else:
+            allowed_types = (int,) if type(spec.value) is int else (int, float)
+            if (
+                type(value) not in allowed_types
+                or (spec.minimum is not None and not value >= spec.minimum)
+                or (spec.maximum is not None and not value <= spec.maximum)
+            ):
+                raise ValueError(f"{key} requires a {type(spec.value).__name__} from {spec.minimum} to {spec.maximum}")
         value = type(spec.value)(value)
 
         async with self._lock:

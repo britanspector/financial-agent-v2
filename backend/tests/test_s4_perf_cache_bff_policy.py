@@ -7,6 +7,7 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from httpx import ASGITransport, AsyncClient
 from redis.exceptions import ConnectionError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -31,6 +32,8 @@ def test_migration_fresh_and_upgrade_from_0008(monkeypatch):
     backend = Path(__file__).resolve().parents[1]
     config = Config()
     config.set_main_option("script_location", str(backend / "alembic"))
+    revision = ScriptDirectory.from_config(config).get_revision("0009_s4_indexes_and_policy")
+    indexes = revision.module.INDEXES
     with benchmark_directory() as directory:
         url = f"sqlite:///{(directory / 'migration.db').as_posix()}"
         monkeypatch.setattr(settings, "database_sync_url", url)
@@ -39,14 +42,11 @@ def test_migration_fresh_and_upgrade_from_0008(monkeypatch):
         def check_scenario_four():
             inspector = sa.inspect(engine)
             assert inspector.get_pk_constraint("policy_configs")["constrained_columns"] == ["key"]
-            indexes = [
-                (table.name, index) for table in Base.metadata.tables.values()
-                for index in table.indexes if index.name.startswith("idx_")
-            ]
             assert len(indexes) == 10
-            for table, index in indexes:
+            for table, name, columns in indexes:
                 actual = {item["name"]: item["column_names"] for item in inspector.get_indexes(table)}
-                assert actual[index.name] == [column.name for column in index.columns]
+                assert actual[name] == list(columns)
+                assert any(index.name == name for index in Base.metadata.tables[table].indexes)
 
         try:
             command.upgrade(config, "head")

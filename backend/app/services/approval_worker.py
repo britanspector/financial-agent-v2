@@ -13,6 +13,8 @@ from app.agent.graph import FinancialAgentGraph
 from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import AppUser, ApprovalRequest, ChatMessage
 from app.services.audit import AuditService
+from app.services.observability import TraceCollector
+from app.services.policy_service import PolicyService
 
 MemoryScheduler = Callable[[int, int, str, str], None]
 
@@ -177,6 +179,13 @@ class ApprovalResumeWorker:
                     {"event": "running", **_approval_snapshot(approval)},
                 )
 
+                collector = await TraceCollector.start(
+                    "approval_resume", "financial_agent.resume", session=session,
+                    policy_service=getattr(graph, "policy_service", None) or PolicyService(coordination),
+                    approval_request_id=approval_id, session_id=approval.session_id, thread_id=approval.thread_id,
+                    metadata={"decision": approval.status},
+                )
+                resume_committed = False
                 try:
                     if not approval.thread_id:
                         raise RuntimeError("Approval has no resumable graph thread")
@@ -184,17 +193,21 @@ class ApprovalResumeWorker:
                     if requester is None:
                         raise RuntimeError("Approval requester no longer exists")
 
-                    state = await graph.resume(
-                        approval.thread_id,
-                        {
-                            "decision": approval.status,
-                            "approval_id": approval.id,
-                            "decision_note": approval.decision_note,
-                            "edited_arguments": approval.edited_arguments_json,
-                        },
-                        user=requester,
-                        session=session,
-                    )
+                    collector.attach_user(requester)
+                    with collector.activate():
+                        state = await graph.resume(
+                            approval.thread_id,
+                            {
+                                "decision": approval.status,
+                                "approval_id": approval.id,
+                                "decision_note": approval.decision_note,
+                                "edited_arguments": approval.edited_arguments_json,
+                            },
+                            user=requester,
+                            session=session,
+                        )
+                    collector.apply_state(state)
+                    state["trace_id"] = collector.trace_id
                     if state.get("interrupted"):
                         raise RuntimeError("Graph remained interrupted after approval decision")
 
@@ -217,7 +230,9 @@ class ApprovalResumeWorker:
                         },
                     )
                     await session.commit()
+                    resume_committed = True
                     await session.refresh(approval)
+                    await collector.persist(session_factory, message_id=approval.result_message_id)
 
                     if final_message is not None and memory_scheduler is not None and approval.session_id is not None:
                         memory_scheduler(
@@ -243,6 +258,9 @@ class ApprovalResumeWorker:
                 except Exception as exc:
                     await session.rollback()
                     error_text = f"{type(exc).__name__}: {exc}"[:1000]
+                    if not resume_committed:
+                        collector.fail(exc)
+                        await collector.persist(session_factory)
                     failed_approval = await session.get(ApprovalRequest, approval_id)
                     if failed_approval is not None:
                         failed_approval.execution_status = "failed"
@@ -338,6 +356,7 @@ async def _persist_resume_messages(
         None,
     )
     if existing_final is not None:
+        existing_final.metadata_json = {**existing_final.metadata_json, "trace_id": state.get("trace_id")}
         return existing_final
 
     final_message = ChatMessage(
@@ -345,6 +364,7 @@ async def _persist_resume_messages(
         role="assistant",
         content=state.get("answer", ""),
         metadata_json={
+            "trace_id": state.get("trace_id"),
             "status": "completed",
             "evidence": state.get("evidence_map", {}),
             "trace": state.get("trace", []),

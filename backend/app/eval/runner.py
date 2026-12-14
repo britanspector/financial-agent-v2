@@ -7,6 +7,7 @@ import asyncio
 import json
 import time
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,13 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.graph import FinancialAgentGraph
 from app.agent.llm import LLMClient, QwenLLMClient
 from app.core.config import ROOT_DIR
+from app.core.redis_client import CoordinationStore
 from app.db.models import AppUser, ChatSession, EvalCaseResult, EvalRun
 from app.db.session import AsyncSessionLocal
 from app.eval.judge import evaluate_case
 from app.eval.metrics import compute_metrics
 from app.eval.projector import graph_tool_calls, project_current_turn
 from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
-from app.services.policy_service import DEFAULT_POLICIES
+from app.services.observability import TraceCollector, trace_span
+from app.services.policy_service import DEFAULT_POLICIES, PolicyService
 
 GOLDEN_SET_PATH = ROOT_DIR / "eval" / "golden_set.jsonl"
 DOMAINS = {"suitability_margin", "knowledge_compliance", "approval_governance", "boundary_redline"}
@@ -224,6 +227,29 @@ def select_eval_cases(
     return cases
 
 
+async def start_case_trace(
+    session: AsyncSession, *, run_id: int, case: dict[str, Any], version_tag: str, mode: str,
+    actor_user_id: int | None, policies: PolicyService,
+) -> TraceCollector | None:
+    if mode != "live_qwen":
+        return None
+    return await TraceCollector.start(
+        "eval", "eval.case", session=session, policy_service=policies, eval_run_id=run_id,
+        input_preview=str(case["query"]), user_role=str(case["role"]), metadata={
+            "case_id": case["case_id"], "domain": case["domain"], "version_tag": version_tag,
+            "expected_route": case["expected_route"], "actor_user_id": actor_user_id,
+        },
+    )
+
+
+def complete_case_trace(collector: TraceCollector, row: EvalCaseResult) -> None:
+    row.trace_id = collector.trace_id
+    if collector.status != "error":
+        collector.status = "completed"
+    collector.metadata["actual_route"] = row.actual_route
+    collector.output_preview = row.agent_answer
+
+
 async def evaluate_single_case(
     session: AsyncSession,
     *,
@@ -241,7 +267,8 @@ async def evaluate_single_case(
         reference = replay
     elif version_tag == "v1-baseline":
         assert judge_llm is not None
-        replay = await _live_baseline_replay(case, llm=judge_llm)
+        with trace_span("eval:baseline", stage="eval:baseline"):
+            replay = await _live_baseline_replay(case, llm=judge_llm)
         reference = None
     else:
         assert live_graph is not None
@@ -344,18 +371,29 @@ async def run_evaluation(
         judge_llm = judge_llm or getattr(live_graph, "llm", None) or QwenLLMClient()
 
     persisted: list[EvalCaseResult] = []
+    policies = getattr(live_graph, "policy_service", None) or PolicyService(CoordinationStore(redis_url=""))
     for case in cases:
-        row = await evaluate_single_case(
-            session,
-            run_id=run.id,
-            case=case,
-            version_tag=version_tag,
-            mode=mode,
-            actor_user_id=actor_user_id,
-            live_graph=live_graph,
-            judge_llm=judge_llm,
+        collector = await start_case_trace(
+            session, run_id=run.id, case=case, version_tag=version_tag, mode=mode,
+            actor_user_id=actor_user_id, policies=policies,
         )
+        with collector.activate() if collector else nullcontext(), trace_span("eval.case"):
+            row = await evaluate_single_case(
+                session,
+                run_id=run.id,
+                case=case,
+                version_tag=version_tag,
+                mode=mode,
+                actor_user_id=actor_user_id,
+                live_graph=live_graph,
+                judge_llm=judge_llm,
+            )
+        if collector is not None:
+            complete_case_trace(collector, row)
         session.add(row)
+        if collector is not None:
+            await session.flush()
+            await collector.persist(session, eval_case_result_id=row.id)
         persisted.append(row)
 
     await session.flush()

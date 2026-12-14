@@ -71,7 +71,7 @@ it("reconnects after premature EOF using the last delivered SSE ID", async () =>
       frame(1, "session_info", { session_id: 1, run_id: "run-1" }) +
       frame(2, "token", { delta: "first" }),
     ))
-    .mockResolvedValueOnce(new Response(frame(3, "done", { message_id: 10, answer: "first and last" })))
+    .mockResolvedValueOnce(new Response(frame(3, "done", { message_id: 10, answer: "first and last", trace_id: "resumed-trace" })))
     .mockResolvedValueOnce(Response.json([]));
   vi.stubGlobal("fetch", fetchMock);
 
@@ -82,6 +82,24 @@ it("reconnects after premature EOF using the last delivered SSE ID", async () =>
   expect(fetchMock.mock.calls[1][0]).toBe("/api/chat/runs/run-1/stream?after_id=2");
   expect(new Headers(fetchMock.mock.calls[1][1].headers).get("Last-Event-ID")).toBe("2");
   expect(useChatStore.getState().messages.at(-1)?.content).toBe("first and last");
+  expect(useChatStore.getState().messages.at(-1)?.metadata_json.trace_id).toBe("resumed-trace");
+});
+
+it("merges the final trace ID into the pending approval message", async () => {
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(new Response(
+      frame(1, "session_info", { session_id: 1, run_id: "approval-run" }) +
+      frame(2, "approval_required", { approval_id: 12, message_id: 9, summary: "Approval required" }) +
+      frame(3, "done", { message_id: 9, status: "pending_approval", trace_id: "approval-trace" }),
+    ))
+    .mockResolvedValueOnce(Response.json([]));
+  vi.stubGlobal("fetch", fetchMock);
+
+  await useChatStore.getState().sendMessage("Request");
+
+  expect(useChatStore.getState().messages.at(-1)).toMatchObject({
+    id: 9, metadata_json: { approval_id: 12, status: "pending_approval", trace_id: "approval-trace" },
+  });
 });
 
 it("discards a previous session's queued tokens and reconnect cleanup", async () => {
