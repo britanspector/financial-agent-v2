@@ -457,7 +457,7 @@ export interface RiskAlertTicketItem {
   ticket_no: string;
   client_id: string;
   alert_type: "margin_warning" | "suitability_mismatch" | "concentration_risk";
-  severity: "high" | "critical" | "medium";
+  severity: "low" | "medium" | "high" | "critical";
   title: string;
   detail: string;
   created_by_user_id: number;

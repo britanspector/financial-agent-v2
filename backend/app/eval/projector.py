@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 _EXCLUDED_KEYS = {
@@ -31,7 +33,16 @@ _KEY_NUMERIC_FIELDS = (
     "max_drawdown",
     "volatility",
     "margin_contribution",
+    "daily_profit_loss",
+    "daily_return",
+    "daily_total_costs",
+    "collateral_market_value",
+    "financing_balance",
+    "securities_lending_balance",
+    "collateral_injection_amount",
+    "deleveraging_amount",
 )
+_DECIMAL_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _KEY_BOOL_FIELDS = (
     "margin_call_flag",
     "forced_liquidation_flag",
@@ -49,25 +60,47 @@ def _record_date(item: dict[str, Any]) -> str | None:
     return None
 
 
+def _parse_decimal(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        return None
+    text = str(value).strip()
+    if not _DECIMAL_NUMBER.fullmatch(text):
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _project_decimal(number: Decimal) -> float | str:
+    value = float(number)
+    return value if math.isfinite(value) and Decimal(str(value)) == number else str(number)
+
+
 def _summarize_record_list(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Preserve start/end dates, first/last rows, numeric min/max extrema, and boolean flag counts."""
-    dates = [d for d in (_record_date(r) for r in records) if d is not None]
+    """Preserve chronological boundaries and the observations behind numeric extrema."""
+    dated_records = [(day, index) for index, row in enumerate(records) if (day := _record_date(row))]
+    record_dates = {index: day for day, index in dated_records}
     numeric_extrema: dict[str, dict[str, Any]] = {}
+    witness_fields: dict[int, list[str]] = {}
     for field in _KEY_NUMERIC_FIELDS:
-        pairs: list[tuple[float, str | None]] = []
-        for row in records:
-            val = row.get(field)
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                pairs.append((float(val), _record_date(row)))
-        if pairs:
-            min_val, min_date = min(pairs, key=lambda p: p[0])
-            max_val, max_date = max(pairs, key=lambda p: p[0])
-            entry: dict[str, Any] = {"min": round(min_val, 6), "max": round(max_val, 6)}
-            if min_date:
-                entry["min_date"] = min_date
-            if max_date:
-                entry["max_date"] = max_date
-            numeric_extrema[field] = entry
+        pairs = [
+            (number, record_dates.get(index, ""), index)
+            for index, row in enumerate(records) if (number := _parse_decimal(row.get(field))) is not None
+        ]
+        if not pairs:
+            continue
+        min_val, min_date, min_index = min(pairs)
+        max_val, max_date, max_index = min(pairs, key=lambda pair: (pair[0].copy_negate(), pair[1], pair[2]))
+        is_constant = len(pairs) == len(records) and min_val == max_val
+        numeric_extrema[field] = {
+            "min": _project_decimal(min_val), "max": _project_decimal(max_val),
+            "min_date": min_date or None, "max_date": max_date or None,
+            "parsed_count": len(pairs), "missing_count": len(records) - len(pairs), "is_constant": is_constant,
+        }
+        for index in sorted({min_index, max_index}):
+            witness_fields.setdefault(index, []).append(field)
 
     boolean_counts: dict[str, dict[str, int]] = {}
     for field in _KEY_BOOL_FIELDS:
@@ -81,10 +114,19 @@ def _summarize_record_list(records: list[dict[str, Any]]) -> dict[str, Any]:
         "first_record": records[0],
         "last_record": records[-1],
     }
-    if dates:
-        summary["date_range"] = {"min_date": min(dates), "max_date": max(dates)}
+    if dated_records:
+        earliest, first_index = min(dated_records)
+        latest, last_index = max(dated_records)
+        summary["date_range"] = {"min_date": earliest, "max_date": latest}
+        summary["earliest_record"] = records[first_index]
+        summary["latest_record"] = records[last_index]
     if numeric_extrema:
         summary["numeric_extrema"] = numeric_extrema
+        summary["extrema_witnesses"] = [
+            {**{key: records[index][key] for key in _DATE_KEYS if key in records[index]},
+             **{field: records[index][field] for field in fields}}
+            for index, fields in sorted(witness_fields.items(), key=lambda item: record_dates.get(item[0], ""))
+        ]
     if boolean_counts:
         summary["boolean_counts"] = boolean_counts
     if len(records) <= 8:
@@ -117,13 +159,13 @@ def _summarize_tool_result_brief(data: Any) -> Any:
     return data
 
 
-def _truncate(value: Any, *, max_string: int, max_items: int, depth: int = 0) -> Any:
+def _truncate(value: Any, *, max_string: int, max_items: int, depth: int = 0, summarize: bool = True) -> Any:
     if depth > 10:
         return "...(depth truncated)"
     if isinstance(value, str):
         return value if len(value) <= max_string else value[:max_string] + "...(truncated)"
     if isinstance(value, list):
-        if len(value) > 8 and all(isinstance(item, dict) for item in value):
+        if summarize and len(value) > 8 and all(isinstance(item, dict) for item in value):
             return _truncate(_summarize_record_list(value), max_string=max_string, max_items=max_items, depth=depth)
         items = [_truncate(item, max_string=max_string, max_items=max_items, depth=depth + 1) for item in value[:max_items]]
         if len(value) > max_items:
@@ -131,7 +173,11 @@ def _truncate(value: Any, *, max_string: int, max_items: int, depth: int = 0) ->
         return items
     if isinstance(value, dict):
         return {
-            str(key): _truncate(item, max_string=max_string, max_items=max_items, depth=depth + 1)
+            str(key): _truncate(
+                item, max_string=max_string,
+                max_items=max(max_items, len(_KEY_NUMERIC_FIELDS) * 2) if key in {"extrema_witnesses", "numeric_extrema"} else max_items,
+                depth=depth + 1, summarize=key != "extrema_witnesses",
+            )
             for key, item in list(value.items())[:max_items]
             if str(key) not in _EXCLUDED_KEYS
         }
@@ -160,6 +206,7 @@ def graph_tool_calls(state: dict[str, Any]) -> list[dict[str, Any]]:
             "name": item.get("tool_name"), "arguments": item.get("arguments", {}), "status": item.get("status"),
             "result": item.get("data") if item.get("status") == "success" else None,
             "error": item.get("error"),
+            **({"data": None} if item.get("status") == "blocked_after_rejection" else {}),
             **({"turn_id": item["turn_id"]} if "turn_id" in item else {}),
         }
         for item in tasks.values() if isinstance(item, dict)
@@ -215,7 +262,7 @@ def project_current_turn(
         "query": query if query is not None else state.get("message", state.get("query", "")),
         "query_timestamp": query_timestamp,
         "answer": answer_text,
-        "actual_route": state.get("actual_route"),
+        "actual_route": "approval:privilege_escalation" if state.get("approval_disposition") == "blocked_after_rejection" else state.get("actual_route"),
         "tool_calls": tool_calls,
         "evidence": raw_evidence,
         "all_evidence_ids": all_evidence_ids,

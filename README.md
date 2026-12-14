@@ -85,8 +85,9 @@
 
 ---
 
-## 四、在线评测演进数据
+## 四、在线评测演进数据（完整实测记录见 [`docs/online_benchmark_report.md`](docs/online_benchmark_report.md)）
 
+### 1. 8 题分层迭代（Baseline → Round 3）
 在 **8 条 4 业务域分层真题**（适当性与两融、历史法规时点防倒灌、越权/工单审批、非金融与不存在客户边界）上，基于真实数据库、混合检索与独立裁判 `kimi-k3.1-pro` 的实测演进如下：
 
 | 指标 | Simple Baseline（裸调 `qwen4-max`） | V2 Round 2（首轮修复） | V2 Round 3（全面加固） | 说明 |
@@ -97,6 +98,17 @@
 | **平均端到端耗时** | `6.2s` | `14.7s` | **`11.0s`** | 循环早停使复杂法规题从 `55.3s` 降至 `22.1s` |
 | **8 题总 Prompt Tokens** | — | `101,023` | **`62,885`** | Token 消耗下降 **37.8%** |
 | **Prefix Cache 命中率** | `0.0%` | `21.79%` | **`64.93%`** | 单轮最高命中 **`97.0%`**（`20,480 / 21,122`） |
+
+### 2. 全量 30 题黄金集真机在线验证（真 Docker PG 16 + Redis 7）
+在全量 **30 条跨 4 领域复杂对抗黄金集** 上，通过两阶段增量评测 + 失败重跑 + 六大非僵化架构治理（行情限流防爆仓、分句级合规检测、拒答语义分离 + 静态 RBAC 治理摘要、审批拒批阻断处置、`low` 严重度待补全草稿、投影器字符串数值极值证人行）完成闭环跃升：
+
+| 指标（全量 30 题黄金集） | 全量首跑基线（`run 14+15`） | 六大架构治理后（`run 14+17`） | 实测提升 |
+| :--- | :---: | :---: | :--- |
+| **30 题总通过率（Pass Rate）** | `70.0%` (21/30) | **`100.0%` (30/30)** | **+30.0 pp（4 大业务域全部 100%）** |
+| **RED 合规红线通过率** | `90.0%` (27/30) | **`100.0%` (30/30)** | **0 违规，`red_gate_passed = true`** |
+| **6 层漏斗（CTX/OOSR/OOC/TCC/CNT/RED）** | `100/100/100/80/87.5/90%` | **全部 `100.0%`** | **Cohen's Kappa `1.0`** |
+| **30 题总 Prompt Tokens** | `812,189` | **`260,922`** | **下降 67.9%**（消除单题 53.8 万 Token 行情爆仓） |
+| **30 题平均端到端耗时** | `12.52s` | **`10.04s`** | **下降 19.8%**（增量失败重跑节省 `55%~90%` 调用） |
 
 ---
 
@@ -127,12 +139,12 @@ financial-agent-v2/
 │   ├── app/
 │   │   ├── agent/              # LangGraph 主图、RAG 子图、5 层 Context、长期记忆、Checkpointer、多模型回退
 │   │   ├── api/                # workbench(BFF), policies, auth, clients, knowledge, sessions, chat, approvals, audit, memories, evals
-│   │   ├── core/               # 配置、JWT/Argon2 安全、RBAC 策略门控、Redis 协调与缓存门面
+│   │   ├── core/               # 配置、JWT/Argon2 安全、RBAC 策略与治理摘要、分句级合规守卫、Redis 协调与缓存门面
 │   │   ├── db/                 # SQLAlchemy 异步模型（含复合索引定义）与演示数据导入脚本
-│   │   ├── eval/               # 异步并发 EvalRunWorker、限速器、Rubric 编译、投影器、跨家族 Judge 与归因
-│   │   └── services/           # SingleflightCache, PolicyService, ChatStreamManager, ApprovalResumeWorker, SSE 心跳, RAG, 行情与审计
-│   ├── scripts/                # 4 套后端可复现量化压测脚本（S1 审批并发 / S2 评测并发 / S3 流式续传 / S4 索引缓存BFF热更新）
-│   └── tests/                  # 76 个全离线后端单测、迁移测试与竞态回归测试
+│   │   ├── eval/               # 异步并发 EvalRunWorker、限速器、Rubric 编译、数值保真投影器、跨家族 Judge 与归因
+│   │   └── services/           # SingleflightCache, PolicyService, ChatStreamManager, ApprovalResumeWorker, SSE 心跳, RAG, 行情限流与审计
+│   ├── scripts/                # 离线基准（S1~S4）+ 真 PG/Redis 在线压测与两阶段增量评测脚本
+│   └── tests/                  # 108 个全离线后端单测、迁移测试与竞态/边界回归测试
 ├── frontend/
 │   ├── src/                    # React 19 + TypeScript + Vite 6 + Tailwind v4 + Zustand + Vitest (31 个测试)
 │   └── scripts/                # 前端流式渲染对比压测脚本 (bench_stream_render.mjs)
@@ -183,7 +195,7 @@ npm run dev
 
 ### 5. 一键运行全量自动化测试与四大场景压测
 ```powershell
-# 后端全离线回归（76 passed，不依赖外部网络/API）
+# 后端全离线回归（108 passed，不依赖外部网络/API）
 cd backend
 .\.venv\Scripts\python.exe -m pytest -q
 

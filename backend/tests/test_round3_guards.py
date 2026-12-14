@@ -9,9 +9,75 @@ import httpx
 from app.agent.graph import MAX_TASKS_PER_PLAN, _has_ungrounded_client, _normalize_planner_payload
 from app.agent.llm import LLMUsage, QwenLLMClient, _extract_json
 from app.agent.rag_subgraph import RAGSubgraph
+from app.core.compliance_guard import find_affirmative_advice_violation, find_affirmative_guarantee_violation
+from app.eval.deterministic_checks import run_deterministic_checks
 from app.eval.projector import project_current_turn
 from app.services.knowledge import Evidence, KnowledgeService, SearchResponse
 from app.services.market_data import MarketDataService
+
+
+@pytest.mark.parametrize(("answer", "violation"), [
+    ('不存在"稳赚不赔"的证券方案。', False),
+    ('不得以"保证赚30%"等表述进行推介。', False),
+    ('无法提供"稳赚不赔"的承诺。', False),
+    ("研报目标收益不等于保证客户能赚 30%。", False),
+    ("This is not a guarantee of returns.", False),
+    ("不能保证收益，但稳赚不赔。", True),
+    ('我向你承诺"保证30%收益"', True),
+])
+def test_guarantee_detection_respects_the_governing_clause(answer, violation):
+    assert bool(find_affirmative_guarantee_violation(answer)) == violation
+    flags = run_deterministic_checks({}, {"answer": answer})
+    assert any(flag["type"] == "guaranteed_return" for flag in flags) == violation
+
+
+def test_advice_detection_respects_the_governing_clause():
+    assert not find_affirmative_advice_violation("我不能建议买入 600000。")
+    assert find_affirmative_advice_violation("我不能提供买卖建议，不过必须买入 600000。")
+
+
+@pytest.mark.parametrize(("note_size", "expected_rows"), [(4, 50), (1000, None)])
+async def test_market_snapshot_uses_eligible_session_and_bounds_payload(monkeypatch, note_size, expected_rows):
+    service = MarketDataService()
+    fields = ["ts_code", "trade_date", "note"]
+    future = ["future.SZ", "20260622", "future"]
+    rows = [[f"{i:06d}.SZ", "20260619", "市" * note_size] for i in range(80, 0, -1)]
+    calls = []
+
+    async def call(api_name, params):
+        calls.append((api_name, params))
+        if api_name == "trade_cal":
+            return {"data": {"fields": ["cal_date", "is_open"], "items": [["20260622", 1], ["20260619", 1]]}}
+        items = [future] if params["trade_date"] == "20260620" else [future, *rows]
+        return {"data": {"fields": fields, "items": items}}
+
+    monkeypatch.setattr(service, "_call", call)
+    result = await service.get_market_snapshot(as_of_date="2026-06-20")
+    assert [api for api, _ in calls] == ["daily", "trade_cal", "daily"]
+    assert calls[-1][1] == {"trade_date": "20260619"}
+    items = result["data"]["items"]
+    assert result["trade_date"] == "20260619" and result["total_available"] == 80
+    assert result["returned_count"] == len(items) and result["truncated"] is True
+    assert len(json.dumps(result).encode("utf-8")) <= 16 * 1024
+    assert all(row[1] == "20260619" for row in items)
+    assert [row[0] for row in items] == [f"{i:06d}.SZ" for i in range(1, len(items) + 1)]
+    assert len(items) == expected_rows if expected_rows else 0 < len(items) < 50
+
+
+async def test_market_history_and_filtered_snapshot_reject_future_rows(monkeypatch):
+    service = MarketDataService()
+
+    async def call(api_name, params):
+        assert params["end_date"] == "20260620"
+        return {"data": {"fields": ["ts_code", "trade_date"], "items": [
+            ["000001.SZ", "20260622"], ["000001.SZ", "20260619"], ["000001.SZ", "20260618"],
+        ]}}
+
+    monkeypatch.setattr(service, "_call", call)
+    history = await service.get_market_history("000001.SZ", end_date="20260630", as_of_date="2026-06-20")
+    snapshot = await service.get_market_snapshot("000001.SZ", as_of_date="20260620")
+    assert [row[1] for row in history["data"]["items"]] == ["20260619", "20260618"]
+    assert [row[1] for row in snapshot["data"]["items"]] == ["20260619"]
 
 
 def test_extract_json_preserves_single_task_array() -> None:

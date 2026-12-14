@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
 import json
 from datetime import date, datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,20 +45,58 @@ class KnowledgeInput(BaseModel):
 
 class MarketSnapshotInput(BaseModel):
     ts_code: str | None = Field(default=None, max_length=30)
+    as_of_date: date | None = None
 
 
 class MarketHistoryInput(BaseModel):
     ts_code: str = Field(min_length=1, max_length=30)
     start_date: str | None = Field(default=None, pattern=r"^\d{8}$")
     end_date: str | None = Field(default=None, pattern=r"^\d{8}$")
+    as_of_date: date | None = None
 
 
 class RiskAlertTicketInput(BaseModel):
     client_id: str = Field(min_length=1, max_length=100)
     alert_type: Literal["margin_warning", "suitability_mismatch", "concentration_risk"]
-    severity: Literal["medium", "high", "critical"] = "high"
+    severity: Literal["low", "medium", "high", "critical"] = "high"
     title: str = Field(min_length=1, max_length=200)
     detail: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("title", "detail")
+    @classmethod
+    def require_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Risk ticket text must not be blank")
+        return value
+
+
+class RiskAlertTicketDraft(RiskAlertTicketInput):
+    alert_type: Literal["margin_warning", "suitability_mismatch", "concentration_risk"] | None = None
+
+
+def edited_task_arguments(
+    edits: dict[str, Any] | None, task_id: str, task_count: int,
+) -> dict[str, Any] | None:
+    if not edits:
+        return None
+    keyed = edits.get(task_id)
+    if isinstance(keyed, dict):
+        return keyed
+    return edits if task_count == 1 else None
+
+
+def complete_risk_ticket_arguments(original: dict[str, Any], edits: dict[str, Any] | None) -> dict[str, Any]:
+    if edits and edits.get("client_id", original.get("client_id")) != original.get("client_id"):
+        raise ValueError("Risk ticket edits must keep the requested client")
+    return RiskAlertTicketInput.model_validate(original | (edits or {})).model_dump(mode="json")
+
+
+def validate_risk_ticket_approval(tasks: list[dict[str, Any]], edits: dict[str, Any] | None) -> None:
+    for task in tasks:
+        if task.get("tool_name") == "create_risk_alert_ticket":
+            complete_risk_ticket_arguments(
+                task["arguments"], edited_task_arguments(edits, task["task_id"], len(tasks)),
+            )
 
 
 class ToolSpec(BaseModel):
@@ -79,7 +116,7 @@ TOOL_SPECS = [
     ToolSpec(name="get_portfolio_analytics", description="Read a customer's portfolio performance analytics.", scope="read:portfolio_analytics", input_model=PaginatedClientInput),
     ToolSpec(name="search_regulatory_knowledge", description="Search regulations, exchange rules, policies, and announcements.", scope="read:knowledge", input_model=KnowledgeInput, source_type="regulatory_knowledge"),
     ToolSpec(name="search_business_knowledge", description="Search brokerage business FAQs and operating guidance.", scope="read:knowledge", input_model=KnowledgeInput, source_type="business_knowledge"),
-    ToolSpec(name="search_research_reports", description="Search local equity research reports.", scope="read:knowledge", input_model=KnowledgeInput, source_type="research_report"),
+    ToolSpec(name="search_research_reports", description="Find evidence for research-report claims, analyst forecasts, target returns or prices, and the underlying assumptions, uncertainties, and risk disclosures.", scope="read:knowledge", input_model=KnowledgeInput, source_type="research_report"),
     ToolSpec(name="get_market_snapshot", description="Read the latest market snapshot, optionally for one security.", scope="read:market_data", input_model=MarketSnapshotInput),
     ToolSpec(name="get_market_history", description="Read daily market history for a security and date range.", scope="read:market_data", input_model=MarketHistoryInput),
     ToolSpec(name="create_risk_alert_ticket", description="Create a formal margin risk warning or suitability mismatch alert ticket in the system (requires compliance approval for advisors).", scope="write:risk_alert", input_model=RiskAlertTicketInput),
@@ -91,7 +128,9 @@ STATIC_TOOL_SCHEMA_PROMPT = json.dumps(
         {
             "name": item.name,
             "description": item.description,
-            "input_schema": item.input_model.model_json_schema(),
+            "input_schema": (
+                RiskAlertTicketDraft if item.name == "create_risk_alert_ticket" else item.input_model
+            ).model_json_schema(),
         }
         for item in TOOL_SPECS
     ],
@@ -137,9 +176,9 @@ class ToolCatalog:
         elif name.startswith("search_"):
             result = await self.rag.run(values.query, source_type=spec.source_type, mode=retrieval_mode)
         elif name == "get_market_snapshot":
-            result = await self.market_data.get_market_snapshot(values.ts_code)
+            result = await self.market_data.get_market_snapshot(**values.model_dump(mode="json"))
         elif name == "get_market_history":
-            result = await self.market_data.get_market_history(**values.model_dump())
+            result = await self.market_data.get_market_history(**values.model_dump(mode="json"))
         elif name == "create_risk_alert_ticket":
             if actor_user_id is None:
                 raise ValueError("actor_user_id is required to create a risk alert ticket")

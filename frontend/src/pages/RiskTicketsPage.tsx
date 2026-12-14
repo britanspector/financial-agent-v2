@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { RiskAlertTicketItem } from "@/types/api";
 
-const severities: Record<string, { label: string; variant: "danger" | "warning" | "info" }> = { high: { label: "高危", variant: "warning" }, critical: { label: "严重", variant: "danger" }, medium: { label: "中等", variant: "info" } };
+const severities: Record<RiskAlertTicketItem["severity"], { label: string; variant: "danger" | "warning" | "info" | "default" }> = { low: { label: "低", variant: "default" }, high: { label: "高危", variant: "warning" }, critical: { label: "严重", variant: "danger" }, medium: { label: "中等", variant: "info" } };
 const alertTypes: Record<string, string> = { margin_warning: "两融维保预警", suitability_mismatch: "适当性错配", concentration_risk: "集中度风险" };
 
 export function RiskTicketsPage() {

@@ -8,11 +8,13 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from pydantic import ValidationError
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.graph import FinancialAgentGraph
+from app.agent.tools import validate_risk_ticket_approval
 from app.api.chat import _schedule_memory_extraction
 from app.api.deps import current_user
 from app.core.rbac import PolicyDecision, authorize
@@ -262,6 +264,15 @@ async def decide_approval(
             raise HTTPException(409, detail="Approval already decided")
         if not approval.thread_id:
             raise HTTPException(409, detail="Approval has no resumable graph thread")
+
+        if payload.decision == "approved":
+            try:
+                validate_risk_ticket_approval((approval.arguments_json or {}).get("tasks", []), payload.edited_arguments)
+            except ValidationError as exc:
+                fields = ", ".join(str(error["loc"][0]) for error in exc.errors())
+                raise HTTPException(422, detail=f"请补全或修正风险工单参数：{fields}") from exc
+            except ValueError as exc:
+                raise HTTPException(422, detail=str(exc)) from exc
 
         # Layer 3: Database CAS optimistic lock (atomic WHERE status='pending' AND version=expected).
         decided_at = datetime.now(timezone.utc)

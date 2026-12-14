@@ -6,6 +6,8 @@ from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
+RefusalReason = Literal["out_of_scope", "privacy_boundary", "prohibited_advice"]
+
 
 class PlannedTask(BaseModel):
     task_id: str = Field(min_length=1, max_length=100)
@@ -17,6 +19,7 @@ class PlannedTask(BaseModel):
 class PlannerOutput(BaseModel):
     extracted_entities: dict[str, Any] = Field(default_factory=dict)
     scope: Literal["in_scope", "out_of_scope", "context_dependent"] | None = None
+    refusal_reason: RefusalReason | None = None
     decision: Literal["execute", "clarify", "no_tool"]
     direct_reply: str | None = None
     tasks: list[PlannedTask] = Field(default_factory=list)
@@ -24,6 +27,10 @@ class PlannerOutput(BaseModel):
 
 class RequestScopeOutput(BaseModel):
     scope: Literal["in_scope", "out_of_scope", "context_dependent"]
+
+
+class AdviceIntentOutput(BaseModel):
+    prohibited_advice: bool
 
 
 class EvidenceGateOutput(BaseModel):
@@ -52,6 +59,9 @@ class AgentState(TypedDict, total=False):
     repair_count: int
     replan_count: int
     validation_route: str
+    refusal_reason: RefusalReason | None
+    advice_intent_checked: bool
+    approval_disposition: Literal["pending_approval", "blocked_after_rejection"] | None
     pending_approval_id: int
     approval_context: dict[str, Any]
     interrupted: bool

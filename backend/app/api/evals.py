@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import require_policy
+from app.core.rbac import PolicyDecision
 from app.core.redis_client import CoordinationStore
 from app.db.models import AppUser, EvalCaseResult, EvalRun
 from app.db.session import AsyncSessionLocal, get_session, session_factory_from
@@ -32,6 +33,7 @@ from app.schemas import (
 )
 
 from app.services.sse import with_heartbeats
+from app.services.audit import AuditService
 
 SSE_HEARTBEAT_SECONDS = 15.0
 
@@ -416,6 +418,10 @@ async def update_attribution(
     )).scalars())
     red_gate = await request.app.state.policy_service.get_value(session, "eval_red_gate_min_rate")
     _apply_metrics(run, compute_metrics(all_cases), red_gate_min_rate=red_gate)
+    await AuditService.record(
+        session, user.id, "eval_attribution_updated", f"eval_case_result:{case.id}",
+        PolicyDecision.ALLOW.value, {"run_id": run.id, **payload.model_dump(exclude_unset=True)},
+    )
     await session.commit()
     await session.refresh(case)
     await session.refresh(run)

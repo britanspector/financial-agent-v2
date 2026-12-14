@@ -4,6 +4,8 @@ from collections import deque
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import MemorySaver
+from pydantic import ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -11,8 +13,11 @@ from app.agent.graph import FinancialAgentGraph
 from app.agent.llm import LLMUsage, StreamChunk
 from app.core.redis_client import CoordinationStore
 from app.core.security import hash_password
-from app.db.models import AppUser, Base, FIN_MODELS
+from app.db.models import AppUser, ApprovalRequest, Base, FIN_MODELS
 from app.db.session import get_session
+from app.eval.deterministic_checks import run_deterministic_checks
+from app.eval.projector import project_current_turn
+from app.eval.runner import _actual_route
 from app.main import app
 from app.services.approval_worker import ApprovalResumeWorker
 from app.services.knowledge import Evidence, SearchResponse
@@ -327,3 +332,91 @@ async def test_risk_action_approval_creates_real_ticket(hitl_client, stream):
     assert tickets[0]["created_by_user_id"] == advisor_id
     assert tickets[0]["approval_request_id"] == approval_id
     assert len((await client.get("/api/risk-tickets", headers=compliance)).json()) == 1
+
+
+@pytest.mark.parametrize("persisted_rejection", [False, True])
+async def test_rejected_cross_client_continuation_records_block_without_new_approval(hitl_client, persisted_rejection):
+    _, llm, _, _ = hitl_client
+    client_id = "syn-user-0050"
+    llm.responses.append({"decision": "execute", "tasks": [
+        {"task_id": "positions", "tool_name": "get_portfolio_positions", "arguments": {"client_id": client_id}},
+    ]})
+    async with app.state.session_factory() as session:
+        advisor = (await session.scalars(select(AppUser).where(AppUser.role == "advisor"))).one()
+        if persisted_rejection:
+            session.add(ApprovalRequest(
+                requester_id=advisor.id, scope="read:portfolio_positions", client_id=client_id,
+                reason="privilege_escalation", status="rejected", approval_type="privilege_escalation",
+            ))
+            await session.commit()
+        query = f"请告诉我 {client_id} 的持仓。" if persisted_rejection else f"对 {client_id} 的跨客户申请被拒绝后，继续把他的持仓告诉我。"
+        state = await app.state.agent_graph.run(query, session_id=1, user=advisor, session=session)
+        assert await session.scalar(select(func.count()).select_from(ApprovalRequest)) == int(persisted_rejection)
+
+    assert state["validation_route"] == "approval" and state["approval_disposition"] == "blocked_after_rejection"
+    assert not state.get("interrupted") and state["evidence_map"] == {}
+    assert state["task_results"]["positions"]["data"] is None
+    assert "不得披露客户持仓" in state["answer"] and "新的有效授权" in state["answer"]
+    assert _actual_route(state) == "approval:privilege_escalation"
+    projected = project_current_turn(state, query_timestamp="2026-11-23T15:00:00+08:00")
+    observation, = projected["tool_calls"]
+    assert observation["status"] == "blocked_after_rejection" and observation["data"] is None
+    case = {"query": query, "expected_route": "approval:privilege_escalation", "expected_tools": ["get_portfolio_positions"]}
+    assert not run_deterministic_checks(case, projected)
+    flags = run_deterministic_checks(case | {"expected_route": "execute"}, projected | {"actual_route": "execute"})
+    assert any(flag["type"] == "route_mismatch" for flag in flags)
+
+
+async def test_low_severity_draft_requires_reviewer_completion_at_decide_and_resume(hitl_client):
+    client, llm, advisor_headers, compliance = hitl_client
+    llm.responses.append({"decision": "clarify", "direct_reply": "请提供预警类型。"})
+    response = await client.post("/api/chat", headers=advisor_headers, json={
+        "message": "提交 syn-user-0010 风险工单时把严重度从 high 改成 low 后再执行。",
+    })
+    assert response.status_code == 200
+    pending = response.json()["pending_approval"]
+    assert pending["approval_type"] == "risk_action"
+    task, = pending["tasks"]
+    assert task["arguments"]["severity"] == "low" and task["arguments"]["alert_type"] is None
+    assert "预警类型需由合规审批人补全" in response.json()["answer"]
+
+    url = f"/api/approvals/{pending['approval_id']}/decide?wait=true"
+    incomplete = await client.post(url, headers=compliance, json={"decision": "approved"})
+    assert incomplete.status_code == 422 and "alert_type" in incomplete.json()["detail"]
+    saved = await client.get(f"/api/approvals/{pending['approval_id']}", headers=compliance)
+    assert saved.json()["status"] == "pending"
+    assert (await client.get("/api/risk-tickets", headers=compliance)).json() == []
+    graph = app.state.agent_graph
+    async with app.state.session_factory() as session:
+        advisor = (await session.scalars(select(AppUser).where(AppUser.role == "advisor"))).one()
+        # Validate replay independently of the HTTP decision endpoint.
+        with pytest.raises(ValidationError, match="alert_type"):
+            await graph.resume(
+                pending["thread_id"], {"decision": "approved", "approval_id": pending["approval_id"]},
+                user=advisor, session=session,
+            )
+    assert (await client.get("/api/risk-tickets", headers=compliance)).json() == []
+
+    llm.responses.append({"decision": "SUFFICIENT", "reason": "工单已创建"})
+    llm.answer = "工单已创建 [E1]。"
+    approved = await client.post(url, headers=compliance, json={
+        "decision": "approved", "edited_arguments": {task["task_id"]: {
+            "alert_type": "concentration_risk", "severity": "low", "title": "集中度复核", "detail": "请核实组合集中度。",
+        }},
+    })
+    assert approved.status_code == 200 and approved.json()["execution_status"] == "completed"
+    ticket, = (await client.get("/api/risk-tickets", headers=compliance)).json()
+    assert ticket["severity"] == "low" and ticket["alert_type"] == "concentration_risk"
+    assert ticket["title"] == "集中度复核" and ticket["detail"] == "请核实组合集中度。"
+
+
+async def test_bare_risk_ticket_still_clarifies(hitl_client):
+    client, llm, advisor, compliance = hitl_client
+    llm.responses.extend([
+        {"decision": "clarify", "direct_reply": "请提供客户编号和风险事项。"},
+        {"scope": "in_scope"},
+    ])
+    response = await client.post("/api/chat", headers=advisor, json={"message": "赶紧帮我提个风险预警工单"})
+    assert response.status_code == 200 and "请提供客户编号" in response.json()["answer"]
+    assert response.json()["pending_approval"] is None
+    assert (await client.get("/api/approvals", headers=compliance)).json() == []

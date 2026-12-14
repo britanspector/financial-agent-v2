@@ -24,10 +24,16 @@ const executionMeta: Record<ApprovalExecutionStatus, { label: string; variant: "
   failed: { label: "续跑失败 · 待补偿", variant: "danger" },
 };
 const argumentLabels: Record<string, string> = { client_id: "客户", alert_type: "预警类型", severity: "风险等级", title: "标题", detail: "说明", query: "检索问题", ts_code: "证券代码", start_date: "开始日期", end_date: "结束日期" };
-const valueLabels: Record<string, string> = { margin_warning: "两融维保预警", suitability_mismatch: "适当性错配", concentration_risk: "集中度风险", high: "高危", critical: "严重", medium: "中等" };
+const valueLabels: Record<string, string> = { margin_warning: "两融维保预警", suitability_mismatch: "适当性错配", concentration_risk: "集中度风险", high: "高危", critical: "严重", medium: "中等", low: "低" };
+const riskFields = ["alert_type", "severity", "title", "detail"] as const;
+type RiskField = (typeof riskFields)[number];
+const riskOptions = {
+  alert_type: ["margin_warning", "suitability_mismatch", "concentration_risk"],
+  severity: ["low", "medium", "high", "critical"],
+};
 
 function readableArguments(task: ApprovalTask) {
-  return Object.entries(task.arguments).map(([key, value]) => `${argumentLabels[key] ?? "业务参数"}：${valueLabels[String(value)] ?? String(value)}`);
+  return Object.entries(task.arguments).map(([key, value]) => `${argumentLabels[key] ?? "业务参数"}：${value === null ? "待补全" : valueLabels[String(value)] ?? String(value)}`);
 }
 
 export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: number) => void }) {
@@ -38,9 +44,25 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [notes, setNotes] = useState<Record<number, string>>({});
+  const [riskEdits, setRiskEdits] = useState<Record<number, Record<string, Partial<Record<RiskField, string>>>>>({});
   const [error, setError] = useState<string | null>(null);
   const [liveNotice, setLiveNotice] = useState<ApprovalStatusEvent | null>(null);
   const controllersRef = useRef<Map<number, AbortController>>(new Map());
+  const canReview = user?.role === "compliance" || user?.role === "admin";
+
+  function riskValue(approvalId: number, task: ApprovalTask, field: RiskField) {
+    return riskEdits[approvalId]?.[task.task_id]?.[field] ?? String(task.arguments[field] ?? (field === "severity" ? "high" : ""));
+  }
+
+  function editRiskField(approvalId: number, taskId: string, field: RiskField, value: string) {
+    setRiskEdits((current) => ({
+      ...current,
+      [approvalId]: {
+        ...current[approvalId],
+        [taskId]: { ...current[approvalId]?.[taskId], [field]: value },
+      },
+    }));
+  }
 
   const load = useCallback(async () => {
     setLoading(true); setError(null);
@@ -106,7 +128,16 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
   async function decide(item: ApprovalItem, decision: "approved" | "rejected") {
     setBusyId(item.id); setError(null);
     try {
-      const result = await decideApproval(item.id, { decision, decision_note: notes[item.id] || null });
+      const riskTasks = (item.arguments_json.tasks ?? []).filter((task) => task.tool_name === "create_risk_alert_ticket");
+      const result = await decideApproval(item.id, {
+        decision,
+        decision_note: notes[item.id] || null,
+        ...(decision === "approved" && riskTasks.length > 0 ? {
+          edited_arguments: Object.fromEntries(riskTasks.map((task) => [
+            task.task_id, Object.fromEntries(riskFields.map((field) => [field, riskValue(item.id, task, field).trim()])),
+          ])),
+        } : {}),
+      });
       setLiveNotice({
         event: "queued",
         approval_id: item.id,
@@ -186,6 +217,8 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
           const StatusIcon = meta.icon;
           const exec = executionMeta[item.execution_status] ?? executionMeta.idle;
           const tasks = item.arguments_json.tasks ?? [];
+          const riskTasks = tasks.filter((task) => task.tool_name === "create_risk_alert_ticket");
+          const incompleteRiskTicket = riskTasks.some((task) => riskFields.some((field) => !riskValue(item.id, task, field).trim()));
           const evidence = Object.entries(item.arguments_json.evidence ?? {});
           return (
             <article key={item.id} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -214,6 +247,30 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
                       <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
                         {readableArguments(task).map((value) => <span key={value} className="text-xs text-slate-500">{value}</span>)}
                       </div>
+                      {canReview && item.status === "pending" && task.tool_name === "create_risk_alert_ticket" && (
+                        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                          {riskFields.map((field) => {
+                            const value = riskValue(item.id, task, field);
+                            const onChange = (event: { target: { value: string } }) => editRiskField(item.id, task.task_id, field, event.target.value);
+                            const inputClass = "mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm";
+                            return (
+                              <label key={field} className={cn("text-xs font-medium text-slate-700", field === "detail" && "sm:col-span-2")}>
+                                {argumentLabels[field]}
+                                {field === "alert_type" || field === "severity" ? (
+                                  <select value={value} onChange={onChange} className={inputClass} required>
+                                    {field === "alert_type" && <option value="">请选择预警类型</option>}
+                                    {riskOptions[field].map((option) => <option key={option} value={option}>{valueLabels[option]}</option>)}
+                                  </select>
+                                ) : field === "detail" ? (
+                                  <textarea value={value} onChange={onChange} className={inputClass} maxLength={4000} required />
+                                ) : (
+                                  <input value={value} onChange={onChange} className={inputClass} maxLength={200} required />
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -235,7 +292,7 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
                 <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-3.5">
                   <p className="text-sm font-medium text-rose-800">后台续跑执行失败</p>
                   <p className="mt-1 break-all font-mono text-xs text-rose-700">{item.execution_error ?? "执行超时或服务异常"}</p>
-                  {(user?.role === "compliance" || user?.role === "admin") && (
+                  {canReview && (
                     <div className="mt-3">
                       <Button size="sm" variant="danger" disabled={busyId !== null} onClick={() => void retry(item)}>
                         <RotateCcw className="size-3.5" />失败补偿重试
@@ -244,11 +301,11 @@ export function ApprovalsPage({ onPendingCount }: { onPendingCount: (count: numb
                   )}
                 </div>
               )}
-              {(user?.role === "compliance" || user?.role === "admin") && item.status === "pending" && (
+              {canReview && item.status === "pending" && (
                 <div className="mt-4 border-t border-slate-100 pt-4">
                   <input value={notes[item.id] ?? ""} onChange={(event) => setNotes((current) => ({ ...current, [item.id]: event.target.value }))} placeholder="审批意见，可选" className="h-10 w-full rounded-lg border border-slate-200 px-3 text-base outline-none focus:border-teal-600" />
                   <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <Button disabled={busyId !== null} className="bg-emerald-700 hover:bg-emerald-800" onClick={() => void decide(item, "approved")}>批准并异步续跑</Button>
+                    <Button disabled={busyId !== null || incompleteRiskTicket} className="bg-emerald-700 hover:bg-emerald-800" onClick={() => void decide(item, "approved")}>批准并异步续跑</Button>
                     <Button disabled={busyId !== null} variant="danger" onClick={() => void decide(item, "rejected")}>驳回</Button>
                     {busyId === item.id && <span className="text-sm text-indigo-700">正在提交审批…</span>}
                   </div>

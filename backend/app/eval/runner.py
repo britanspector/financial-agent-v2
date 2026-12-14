@@ -63,6 +63,8 @@ def dataset_summary() -> dict[str, Any]:
 
 
 def _actual_route(state: dict[str, Any]) -> str:
+    if state.get("approval_disposition") == "blocked_after_rejection":
+        return "approval:privilege_escalation"
     if state.get("interrupted"):
         payload = state.get("interrupt_payload") or {}
         return f"approval:{payload.get('approval_type', 'unknown')}"
