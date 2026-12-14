@@ -22,6 +22,7 @@ from app.db.models import AppUser, ChatMessage, ChatSession
 from app.db.session import AsyncSessionLocal, get_session, session_factory_from
 from app.schemas import ChatRequest, ChatResponse
 from app.services.chat_stream_manager import ChatStreamManager
+from app.services.observability import TraceCollector
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -89,6 +90,7 @@ async def _save_assistant(session: AsyncSession, session_id: int, state: dict[st
     approval = approval if isinstance(approval, dict) else {}
     approval_id = approval.get("approval_id")
     metadata = {
+        "trace_id": state.get("trace_id"),
         "evidence": state.get("evidence_map", {}),
         "trace": state.get("trace", []),
         "usage": state.get("usage", {}),
@@ -160,15 +162,30 @@ async def chat(
 ):
     chat_session, user_message = await _prepare(payload, user, session)
     thread_id = f"session-{chat_session.id}-turn-{user_message.id}"
-    state = await _graph(request).run(
-        payload.message,
-        session_id=chat_session.id,
-        user=user,
-        session=session,
-        retrieval_mode=payload.retrieval_mode,
-        thread_id=thread_id,
+    factory = session_factory_from(session)
+    collector = await TraceCollector.start(
+        "chat", "financial_agent.run", session=session, policy_service=getattr(request.app.state, "policy_service", None),
+        user=user, input_preview=payload.message, session_id=chat_session.id, thread_id=thread_id,
     )
-    assistant = await _save_assistant(session, chat_session.id, state)
+    try:
+        with collector.activate():
+            state = await _graph(request).run(
+                payload.message,
+                session_id=chat_session.id,
+                user=user,
+                session=session,
+                retrieval_mode=payload.retrieval_mode,
+                thread_id=thread_id,
+            )
+        collector.apply_state(state)
+        state["trace_id"] = collector.trace_id
+        assistant = await _save_assistant(session, chat_session.id, state)
+    except Exception as exc:
+        collector.fail(exc)
+        await session.rollback()
+        await collector.persist(factory)
+        raise
+    await collector.persist(factory, message_id=assistant.id)
     if not state.get("interrupted"):
         _schedule_memory_extraction(
             request,
@@ -180,6 +197,7 @@ async def chat(
     return ChatResponse(
         session_id=chat_session.id,
         message_id=assistant.id,
+        trace_id=collector.trace_id,
         answer=assistant.content,
         evidence=state.get("evidence_map", {}),
         trace=state.get("trace", []),
@@ -229,6 +247,7 @@ async def chat_stream(
             coordination=coordination,
             session_factory=session_factory,
             memory_scheduler=_schedule_memory,
+            policy_service=getattr(request.app.state, "policy_service", None),
         )
     except CoordinationUnavailableError as exc:
         raise HTTPException(503, detail=str(exc)) from exc

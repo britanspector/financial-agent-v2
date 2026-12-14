@@ -167,6 +167,7 @@ class EvalCaseResult(Base):
     __tablename__ = "eval_case_results"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     run_id: Mapped[int] = mapped_column(Integer, index=True)
+    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     case_id: Mapped[str] = mapped_column(String(100), index=True)
     domain: Mapped[str] = mapped_column(String(100), index=True)
     query: Mapped[str] = mapped_column(Text)
@@ -190,6 +191,82 @@ class EvalCaseResult(Base):
     trace_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     llm_calls_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class AgentTrace(Base):
+    __tablename__ = "agent_traces"
+    __table_args__ = (
+        Index("idx_agent_traces_source_created", "source", "created_at"),
+        Index("idx_agent_traces_status_created", "status", "created_at"),
+        Index("idx_agent_traces_user_created", "user_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trace_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    source: Mapped[str] = mapped_column(String(32), index=True)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    session_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    message_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    eval_run_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    eval_case_result_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    approval_request_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    thread_id: Mapped[str | None] = mapped_column(String(120), index=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    username: Mapped[str | None] = mapped_column(String(100))
+    user_role: Mapped[str | None] = mapped_column(String(30), index=True)
+    input_preview: Mapped[str] = mapped_column(Text, default="", server_default="")
+    output_preview: Mapped[str] = mapped_column(Text, default="", server_default="")
+    total_latency_ms: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    llm_latency_ms: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    llm_call_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    fallback_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    guard_flag_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cache_hit_rate: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    models_used_json: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
+    tags_json: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, default=lambda: datetime.now(timezone.utc))
+
+
+class AgentObservation(Base):
+    __tablename__ = "agent_observations"
+    __table_args__ = (
+        Index("idx_agent_obs_trace_seq", "trace_id", "sequence"),
+        Index("idx_agent_obs_trace_parent", "trace_id", "parent_observation_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    observation_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    trace_id: Mapped[str] = mapped_column(String(64), index=True)
+    parent_observation_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    obs_type: Mapped[str] = mapped_column(String(20), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    stage: Mapped[str | None] = mapped_column(String(80))
+    level: Mapped[str] = mapped_column(String(20), default="DEFAULT", server_default="DEFAULT")
+    status: Mapped[str] = mapped_column(String(20), default="ok", server_default="ok")
+    sequence: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    start_offset_ms: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    model: Mapped[str | None] = mapped_column(String(100))
+    requested_model: Mapped[str | None] = mapped_column(String(100))
+    is_fallback: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    attempt_index: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    input_json: Mapped[Any | None] = mapped_column(JSON(none_as_null=True))
+    output_json: Mapped[Any | None] = mapped_column(JSON(none_as_null=True))
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 FIN_TABLES = {

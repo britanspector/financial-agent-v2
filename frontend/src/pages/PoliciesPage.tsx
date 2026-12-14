@@ -8,7 +8,7 @@ import type { CacheStats, PolicyCategory, PolicyConfigItem, PolicyValue, UserRol
 
 type Timings = WorkbenchBootstrapResponse["stage_timings_ms"];
 
-const groups: Record<PolicyCategory, string> = { risk: "风控阈值", cache: "缓存治理", eval: "评测门禁" };
+const groups: Record<PolicyCategory, string> = { risk: "风控阈值", cache: "缓存治理", eval: "评测门禁", observability: "观测治理" };
 const stages: Record<keyof Timings, string> = {
   sessions_ms: "会话",
   approvals_ms: "审批",

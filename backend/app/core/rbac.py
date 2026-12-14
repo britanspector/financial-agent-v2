@@ -11,6 +11,7 @@ class PolicyDecision(StrEnum):
 ROLES = {"advisor", "compliance", "admin"}
 READ_CLIENT_SCOPES = {"read:customer_context", "read:margin_account", "read:portfolio_positions", "read:portfolio_analytics"}
 ALL_SCOPES = READ_CLIENT_SCOPES | {"read:market_data", "read:knowledge", "write:risk_alert", "approve:requests", "manage:eval"}
+ADMIN_ONLY_SCOPES = {"view:observability"}
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,8 @@ class PolicyResult:
 def authorize(role: str, scope: str, client_id: str | None = None, allowed_client_ids: list[str] | None = None) -> PolicyResult:
     if role == "admin":
         return PolicyResult(PolicyDecision.ALLOW)
+    if scope in ADMIN_ONLY_SCOPES:
+        return PolicyResult(PolicyDecision.DENY, "insufficient_scope")
     if role == "compliance" and (scope in ALL_SCOPES):
         return PolicyResult(PolicyDecision.ALLOW)
     if role == "advisor":

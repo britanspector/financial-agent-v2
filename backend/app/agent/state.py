@@ -33,6 +33,7 @@ class EvidenceGateOutput(BaseModel):
 
 
 class AgentState(TypedDict, total=False):
+    trace_id: str
     thread_id: str
     session_id: int
     message: str

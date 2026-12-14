@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent.checkpointer import CheckpointerManager
 from app.agent.graph import FinancialAgentGraph
-from app.api import approvals, audit, auth, chat, clients, evals, knowledge, memories, policies, sessions, workbench
+from app.api import approvals, audit, auth, chat, clients, evals, knowledge, memories, policies, sessions, traces, workbench
 from app.core.redis_client import CoordinationStore
 from app.db.session import AsyncSessionLocal
 from app.eval.worker import EvalRunWorker
@@ -86,6 +86,7 @@ app.include_router(memories.router)
 app.include_router(evals.router)
 app.include_router(chat.router)
 app.include_router(policies.router)
+app.include_router(traces.router)
 app.include_router(workbench.router)
 
 
