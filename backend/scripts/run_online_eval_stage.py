@@ -139,7 +139,7 @@ async def run_stage(
             run = EvalRun(
                 name=run_name,
                 version_tag="v2-full-agent",
-                mode="live",
+                mode="live_qwen",
                 domain_filter=None,
                 rubric_version="v1",
                 rubric_sha256=rubric_fingerprint(rubrics),
@@ -165,7 +165,7 @@ async def run_stage(
             run_id,
             selected,
             version_tag="v2-full-agent",
-            mode="live",
+            mode="live_qwen",
             concurrency=concurrency,
             actor_user_id=admin.id,
             session_factory=AsyncSessionLocal,
@@ -258,7 +258,7 @@ async def export_run(run_id: int | None = None, *, prev_run_ids: list[int] | Non
     async with AsyncSessionLocal() as session:
         if run_id is None:
             final_run = (
-                await session.execute(select(EvalRun).where(EvalRun.mode == "live").order_by(EvalRun.id.desc()).limit(1))
+                await session.execute(select(EvalRun).where(EvalRun.mode.in_(("live_qwen", "live"))).order_by(EvalRun.id.desc()).limit(1))
             ).scalar_one()
         else:
             final_run = await session.get(EvalRun, run_id)
@@ -359,7 +359,7 @@ async def run_failed_rerun(
             child = EvalRun(
                 name=f"{parent.name}-rerun-failed",
                 version_tag=parent.version_tag,
-                mode="live",
+                mode="live_qwen",
                 domain_filter=parent.domain_filter,
                 rubric_version="v1",
                 rubric_sha256=rubric_fingerprint(rubrics),
@@ -420,7 +420,7 @@ async def run_failed_rerun(
             child_id,
             rerun_cases,
             version_tag="v2-full-agent",
-            mode="live",
+            mode="live_qwen",
             concurrency=concurrency,
             actor_user_id=admin.id,
             session_factory=AsyncSessionLocal,

@@ -238,17 +238,18 @@ async def rerun_failed_cases(
     if not retry_case_ids:
         raise HTTPException(409, detail="Parent run has zero failed or unstarted cases to rerun")
 
-    cases_to_run = select_eval_cases(mode=parent.mode, case_ids=retry_case_ids)
+    parent_mode = "live_qwen" if parent.mode == "live" else parent.mode
+    cases_to_run = select_eval_cases(mode=parent_mode, case_ids=retry_case_ids)
     if not cases_to_run:
         raise HTTPException(409, detail="The cases to rerun are no longer in the evaluation dataset")
     rubrics = load_rubrics()
     child_name = (payload.name or f"{parent.name} · 失败补跑 ({len(cases_to_run)} 条)")[:200]
-    use_async = payload.async_execution if payload.async_execution is not None else (parent.mode == "live_qwen")
+    use_async = payload.async_execution if payload.async_execution is not None else (parent_mode == "live_qwen")
 
     child = EvalRun(
         name=child_name,
         version_tag=parent.version_tag,
-        mode=parent.mode,
+        mode=parent_mode,
         domain_filter=parent.domain_filter,
         rubric_version="v1",
         rubric_sha256=rubric_fingerprint(rubrics),
@@ -271,6 +272,7 @@ async def rerun_failed_cases(
     for src in passed_rows:
         clone = EvalCaseResult(
             run_id=child.id,
+            trace_id=src.trace_id,
             case_id=src.case_id,
             domain=src.domain,
             query=src.query,
@@ -304,7 +306,7 @@ async def rerun_failed_cases(
     await session.commit()
     await session.refresh(child)
 
-    graph = getattr(request.app.state, "agent_graph", None) if parent.mode == "live_qwen" else None
+    graph = getattr(request.app.state, "agent_graph", None) if parent_mode == "live_qwen" else None
     llm = getattr(graph, "llm", None) if graph is not None else None
     worker = _eval_worker(request)
 
@@ -313,7 +315,7 @@ async def rerun_failed_cases(
             child.id,
             cases_to_run,
             version_tag=parent.version_tag,
-            mode=parent.mode,
+            mode=parent_mode,
             concurrency=payload.concurrency,
             actor_user_id=user.id,
             session_factory=_session_factory(request),
@@ -324,7 +326,7 @@ async def rerun_failed_cases(
         return await _detail(session, child)
 
     child_id = child.id
-    version_tag, mode, actor_user_id = parent.version_tag, parent.mode, user.id
+    version_tag, mode, actor_user_id = parent.version_tag, parent_mode, user.id
     await session.close()
     await worker.execute_run(
         child_id,

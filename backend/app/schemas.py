@@ -363,6 +363,11 @@ class EvalRunOut(BaseModel):
     name: str
     version_tag: str
     mode: EvalMode
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def normalize_legacy_mode(cls, value: Any) -> Any:
+        return "live_qwen" if value == "live" else value
     domain_filter: str | None
     rubric_version: str
     rubric_sha256: str
