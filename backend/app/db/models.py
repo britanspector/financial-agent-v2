@@ -193,6 +193,34 @@ class EvalCaseResult(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
 
+class EvalDatasetItem(Base):
+    __tablename__ = "eval_dataset_items"
+    __table_args__ = (Index("idx_eval_dataset_items_active_domain", "is_active", "domain"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    case_id: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    domain: Mapped[str] = mapped_column(String(100), index=True)
+    role: Mapped[str] = mapped_column(String(30))
+    query: Mapped[str] = mapped_column(Text)
+    query_timestamp: Mapped[str] = mapped_column(String(50))
+    expected_tools_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    expected_route: Mapped[str] = mapped_column(String(100))
+    gold_key_points_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    human_labels_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    replay_baseline_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    replay_v2_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    source: Mapped[str] = mapped_column(String(32), index=True, default="golden_file")
+    source_trace_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    source_session_id: Mapped[int | None] = mapped_column(Integer)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_by_user_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
 class AgentTrace(Base):
     __tablename__ = "agent_traces"
     __table_args__ = (

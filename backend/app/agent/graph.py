@@ -233,7 +233,8 @@ class FinancialAgentGraph:
         async def wrapped(state: AgentState) -> dict[str, Any]:
             started = time.perf_counter()
             await self._emit("node_start", name, {})
-            with trace_span(name, stage=name):
+            input_data = {"user_message": state.get("message")} if name == "load_context" else None
+            with trace_span(name, stage=name, input_data=input_data):
                 collector = get_active_collector()
                 try:
                     result = await function(state)

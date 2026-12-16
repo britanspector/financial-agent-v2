@@ -256,6 +256,8 @@ class TraceCollector:
         self.input_preview = state.get("message") or self.input_preview
         self.guard_flag_count = len(state.get("guard_flags") or [])
         self.metadata["route"] = state.get("validation_route")
+        if state.get("current_date"):
+            self.metadata["current_date"] = state["current_date"]
         if self.source != "eval" and state.get("session_id") is not None:
             self._links["session_id"] = state["session_id"]
         if state.get("thread_id"):

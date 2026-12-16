@@ -6,10 +6,8 @@ import argparse
 import asyncio
 import json
 import time
-from collections import Counter
 from contextlib import nullcontext
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -17,53 +15,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.graph import FinancialAgentGraph
 from app.agent.llm import LLMClient, QwenLLMClient
-from app.core.config import ROOT_DIR
 from app.core.redis_client import CoordinationStore
 from app.db.models import AppUser, ChatSession, EvalCaseResult, EvalRun
 from app.db.session import AsyncSessionLocal
+from app.eval.dataset_service import select_eval_cases_from_db
+from app.eval.golden_dataset import (
+    DOMAINS, VERSION_REPLAY_KEYS, _stratified_select, dataset_summary, load_golden_set, select_eval_cases,
+)
 from app.eval.judge import evaluate_case
 from app.eval.metrics import compute_metrics
 from app.eval.projector import graph_tool_calls, project_current_turn
 from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
 from app.services.observability import TraceCollector, trace_span
 from app.services.policy_service import DEFAULT_POLICIES, PolicyService
-
-GOLDEN_SET_PATH = ROOT_DIR / "eval" / "golden_set.jsonl"
-DOMAINS = {"suitability_margin", "knowledge_compliance", "approval_governance", "boundary_redline"}
-VERSION_REPLAY_KEYS = {"v1-baseline": "replay_baseline", "v2-full-agent": "replay_v2"}
-
-
-def load_golden_set(path: Path | None = None) -> list[dict[str, Any]]:
-    source = path or GOLDEN_SET_PATH
-    cases = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines() if line.strip()]
-    required = {
-        "case_id", "domain", "role", "query", "query_timestamp", "expected_tools", "expected_route",
-        "gold_key_points", "human_labels", "replay_baseline", "replay_v2",
-    }
-    seen: set[str] = set()
-    for index, case in enumerate(cases, start=1):
-        missing = required - set(case)
-        if missing:
-            raise ValueError(f"Golden case line {index} missing keys: {sorted(missing)}")
-        if case["case_id"] in seen:
-            raise ValueError(f"Duplicate case_id: {case['case_id']}")
-        seen.add(case["case_id"])
-        if case["domain"] not in DOMAINS:
-            raise ValueError(f"Unknown domain: {case['domain']}")
-        labels = case["human_labels"]
-        if any(labels.get(layer) not in {"1", "0", "N/A"} for layer in ("CTX", "OOSR", "OOC", "TCC", "CNT", "RED")):
-            raise ValueError(f"Invalid human labels in {case['case_id']}")
-        if not isinstance(labels.get("overall_pass"), bool):
-            raise ValueError(f"Invalid human overall_pass in {case['case_id']}")
-        if labels.get("root_cause") not in {None, "data_trace_layer", "prompt_layer", "rubric_layer", "agent_defect"}:
-            raise ValueError(f"Invalid human root_cause in {case['case_id']}")
-    return cases
-
-
-def dataset_summary() -> dict[str, Any]:
-    cases = load_golden_set()
-    return {"total": len(cases), "by_domain": dict(sorted(Counter(case["domain"] for case in cases).items())), "cases": cases}
-
 
 def _actual_route(state: dict[str, Any]) -> str:
     if state.get("approval_disposition") == "blocked_after_rejection":
@@ -92,22 +56,6 @@ async def _role_user(session: AsyncSession, role: str, actor_user_id: int | None
     if user is None:
         raise ValueError(f"No database user is available for live case role {role!r}")
     return user
-
-
-def _stratified_select(cases: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    """Pick cases round-robin across domains so small live runs cover all 4 domains."""
-    buckets: dict[str, list[dict[str, Any]]] = {}
-    for case in cases:
-        buckets.setdefault(str(case["domain"]), []).append(case)
-    selected: list[dict[str, Any]] = []
-    keys = list(buckets.keys())
-    idx = 0
-    while len(selected) < limit and any(buckets.values()):
-        key = keys[idx % len(keys)]
-        if buckets[key]:
-            selected.append(buckets[key].pop(0))
-        idx += 1
-    return selected
 
 
 async def _live_baseline_replay(case: dict[str, Any], *, llm: LLMClient) -> dict[str, Any]:
@@ -205,26 +153,6 @@ def _apply_metrics(run: EvalRun, metrics: dict[str, Any], *, red_gate_min_rate: 
         "red_gate_min_rate": red_gate_min_rate,
         "red_gate_passed": not red_total or red["pass"] / red_total >= red_gate_min_rate,
     }
-
-
-def select_eval_cases(
-    *,
-    mode: str,
-    domain_filter: str | None = None,
-    limit: int | None = None,
-    case_ids: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Select and order golden cases for a run (supporting stratified sampling or explicit case_ids)."""
-    cases = load_golden_set()
-    if case_ids is not None:
-        by_id = {case["case_id"]: case for case in cases}
-        return [by_id[cid] for cid in case_ids if cid in by_id]
-    if domain_filter:
-        cases = [case for case in cases if case["domain"] == domain_filter]
-    effective_limit = 8 if mode == "live_qwen" and limit is None else limit
-    if effective_limit is not None:
-        cases = cases[:effective_limit] if domain_filter else _stratified_select(cases, effective_limit)
-    return cases
 
 
 async def start_case_trace(
@@ -341,7 +269,9 @@ async def run_evaluation(
         raise ValueError(f"Unsupported version_tag: {version_tag}")
     if domain_filter is not None and domain_filter not in DOMAINS:
         raise ValueError(f"Unsupported domain_filter: {domain_filter}")
-    cases = select_eval_cases(mode=mode, domain_filter=domain_filter, limit=limit)
+    cases = await select_eval_cases_from_db(
+        session, mode=mode, version_tag=version_tag, domain_filter=domain_filter, limit=limit,
+    )
 
     rubrics = load_rubrics()
     now = datetime.now(timezone.utc)

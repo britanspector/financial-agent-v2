@@ -84,8 +84,43 @@ class QwenLLMClient:
         temperature: float = 0.0,
         response_format: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], LLMUsage]:
+        _, parsed, _, _, usage = await self._chat_complete(
+            messages, model=model, temperature=temperature,
+            response_format=response_format or {"type": "json_object"},
+            allow_fallback=True, strict_json=True,
+        )
+        assert parsed is not None
+        return parsed, usage
+
+    async def chat_complete(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        model: str,
+        temperature: float = 0.0,
+        response_format: dict[str, Any] | None = None,
+        allow_fallback: bool = False,
+    ) -> tuple[str, dict[str, Any] | None, str | None, str, LLMUsage]:
+        """Return raw output, parsed JSON, parse error, model used, and usage."""
+        return await self._chat_complete(
+            messages, model=model, temperature=temperature, response_format=response_format,
+            allow_fallback=allow_fallback, strict_json=False,
+        )
+
+    async def _chat_complete(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        model: str,
+        temperature: float,
+        response_format: dict[str, Any] | None,
+        allow_fallback: bool,
+        strict_json: bool,
+    ) -> tuple[str, dict[str, Any] | None, str | None, str, LLMUsage]:
         started = time.perf_counter()
-        candidates = [model, *[m for m in settings.fallback_model_list if m != model]]
+        candidates = [model]
+        if allow_fallback:
+            candidates.extend(m for m in settings.fallback_model_list if m != model)
         collector = get_active_collector()
         attempt_index = 0
         last_error: Exception | None = None
@@ -94,9 +129,10 @@ class QwenLLMClient:
                 "model": candidate_model,
                 "messages": list(messages),
                 "enable_thinking": False,
-                "response_format": response_format or {"type": "json_object"},
                 "stream": False,
             }
+            if response_format is not None:
+                payload["response_format"] = response_format
             if not candidate_model.startswith("kimi-"):
                 payload["temperature"] = temperature
             elif temperature == 0.0:
@@ -104,7 +140,8 @@ class QwenLLMClient:
             for transient_attempt in range(2):
                 attempt_index += 1
                 generation = collector.generation(
-                    "chat_json", requested_model=model, model=candidate_model, is_fallback=idx > 0,
+                    "chat_json" if strict_json else "chat_complete",
+                    requested_model=model, model=candidate_model, is_fallback=idx > 0,
                     attempt_index=attempt_index, input_data={**payload, "temperature": payload.get("temperature")},
                 ) if collector else nullcontext()
                 try:
@@ -116,10 +153,20 @@ class QwenLLMClient:
                         content = _message_text(body["choices"][0]["message"].get("content", ""))
                         if observation is not None and collector.capture_payloads:
                             observation.output_json = {"raw": content}
-                        parsed = _extract_json(content)
-                        if observation is not None and collector.capture_payloads:
-                            observation.output_json = {"raw": content, "parsed": parsed}
-                        return parsed, usage
+                        parsed = None
+                        parse_error = None
+                        if response_format is not None:
+                            try:
+                                parsed = _extract_json(content)
+                            except ValueError as exc:
+                                if strict_json:
+                                    raise
+                                parse_error = str(exc)
+                            if observation is not None and collector.capture_payloads:
+                                observation.output_json.update(
+                                    {"parsed": parsed} if parse_error is None else {"parse_error": parse_error}
+                                )
+                        return content, parsed, parse_error, candidate_model, usage
                 except _TRANSIENT_ERRORS as exc:
                     last_error = exc
                     if transient_attempt == 0:
@@ -247,7 +294,7 @@ class QwenLLMClient:
             async with httpx.AsyncClient(trust_env=False, timeout=self.timeout) as client:
                 response = await client.post(self.url, headers=headers, json=payload)
         if response.is_error:
-            detail = response.text[:500]
+            detail = response.text.replace(self.api_key, "[redacted]")[:500]
             raise httpx.HTTPStatusError(
                 f"{response.status_code} from LLM endpoint: {detail}",
                 request=response.request,

@@ -1,7 +1,11 @@
 import { useAuthStore } from "@/stores/useAuthStore";
 import type { PolicyConfigItem, PolicyConfigList, PolicyValue, WorkbenchBootstrapResponse } from "@/types/api";
 import type { AgentTraceDetailOut, TraceCleanupResponse, TraceFilters, TraceListResponse, TraceSummaryOut } from "@/types/api";
-import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, ApprovalStatusEvent, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalProgressEvent, EvalRerunFailedPayload, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, GoldenDatasetOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
+import type { ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalItem, ApprovalStatus, ApprovalStatusEvent, EvalAttributionUpdatePayload, EvalAttributionUpdateResponse, EvalProgressEvent, EvalRerunFailedPayload, EvalRunCreatePayload, EvalRunDetailOut, EvalRunOut, MemoryCategory, MemoryCreatePayload, MemoryUpdatePayload, RiskAlertTicketItem, RubricOut, UserMemoryItem } from "@/types/api";
+import type {
+  EvalDatasetDraftOut, EvalDatasetFilters, EvalDatasetItemCreate, EvalDatasetItemOut, EvalDatasetItemUpdate,
+  EvalDatasetOut, EvalDatasetSyncOut, PlaygroundModelsOut, PlaygroundRunOut, PlaygroundRunRequest,
+} from "@/types/api";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -15,7 +19,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function fetchResponse(path: string, init: RequestInit): Promise<Response> {
   const token = useAuthStore.getState().token;
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -28,6 +32,11 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     try { detail = (await response.json()).detail; } catch { detail = response.statusText; }
     throw new ApiError(typeof detail === "string" ? detail : `请求失败 (${response.status})`, response.status, detail);
   }
+  return response;
+}
+
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetchResponse(path, init);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
@@ -154,7 +163,46 @@ export function deleteMemory(id: number): Promise<{ deleted: boolean }> {
 }
 
 export function listEvalRubrics(): Promise<RubricOut[]> { return apiFetch<RubricOut[]>("/api/evals/rubrics"); }
-export function getEvalDataset(): Promise<GoldenDatasetOut> { return apiFetch<GoldenDatasetOut>("/api/evals/dataset"); }
+export function getEvalDataset(filters: EvalDatasetFilters = {}, signal?: AbortSignal): Promise<EvalDatasetOut> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value) params.set(key, String(value));
+  }
+  return apiFetch(`/api/evals/dataset${params.size ? `?${params}` : ""}`, { signal });
+}
+
+export function getDatasetDraftFromTrace(traceId: string, signal?: AbortSignal): Promise<EvalDatasetDraftOut> {
+  return apiFetch(`/api/evals/dataset/draft-from-trace/${encodeURIComponent(traceId)}`, { signal });
+}
+
+export function createEvalDatasetItem(payload: EvalDatasetItemCreate): Promise<EvalDatasetItemOut> {
+  return apiFetch("/api/evals/dataset/items", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function updateEvalDatasetItem(caseId: string, payload: EvalDatasetItemUpdate): Promise<EvalDatasetItemOut> {
+  return apiFetch(`/api/evals/dataset/items/${encodeURIComponent(caseId)}`, { method: "PATCH", body: JSON.stringify(payload) });
+}
+
+export function deleteEvalDatasetItem(caseId: string): Promise<void> {
+  return apiFetch(`/api/evals/dataset/items/${encodeURIComponent(caseId)}`, { method: "DELETE" });
+}
+
+export function syncGoldenDataset(): Promise<EvalDatasetSyncOut> {
+  return apiFetch("/api/evals/dataset/sync-golden", { method: "POST" });
+}
+
+export async function exportEvalDatasetJsonl(includeInactive = false): Promise<Blob> {
+  const response = await fetchResponse(`/api/evals/dataset/export${includeInactive ? "?include_inactive=true" : ""}`, {});
+  return response.blob();
+}
+
+export function getPlaygroundModels(signal?: AbortSignal): Promise<PlaygroundModelsOut> {
+  return apiFetch("/api/traces/playground/models", { signal });
+}
+
+export function runPlayground(payload: PlaygroundRunRequest, signal?: AbortSignal): Promise<PlaygroundRunOut> {
+  return apiFetch("/api/traces/playground/run", { method: "POST", body: JSON.stringify(payload), signal });
+}
 export function listEvalRuns(): Promise<EvalRunOut[]> { return apiFetch<EvalRunOut[]>("/api/evals/runs"); }
 export function getEvalRun(runId: number): Promise<EvalRunDetailOut> { return apiFetch<EvalRunDetailOut>(`/api/evals/runs/${runId}`); }
 export function createEvalRun(payload: EvalRunCreatePayload): Promise<EvalRunDetailOut> {

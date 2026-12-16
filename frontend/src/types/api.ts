@@ -43,6 +43,106 @@ export interface GoldenDatasetOut {
   cases: Array<Record<string, JsonValue>>;
 }
 
+export type EvalDatasetSource = "golden_file" | "trace_curated" | "manual";
+export type EvalDatasetDomain = "suitability_margin" | "knowledge_compliance" | "approval_governance" | "boundary_redline";
+
+interface EvalDatasetFields {
+  domain: EvalDatasetDomain;
+  role: UserRole;
+  query: string;
+  query_timestamp: string;
+  expected_tools: string[];
+  expected_route: string;
+  gold_key_points: string[];
+  notes: string;
+  is_active: boolean;
+}
+
+export interface EvalDatasetItemCreate extends Omit<EvalDatasetFields, "notes" | "is_active"> {
+  case_id: string;
+  source?: Exclude<EvalDatasetSource, "golden_file">;
+  source_trace_id?: string | null;
+  source_session_id?: number | null;
+  human_labels?: Record<string, JsonValue>;
+  notes?: string;
+  is_active?: boolean;
+}
+
+export type EvalDatasetItemUpdate = Partial<EvalDatasetFields>;
+
+export interface EvalDatasetItemOut extends EvalDatasetFields {
+  id: number | null;
+  case_id: string;
+  source: EvalDatasetSource;
+  source_trace_id: string | null;
+  source_session_id: number | null;
+  human_labels: Record<string, JsonValue>;
+  replay_baseline: Record<string, JsonValue> | null;
+  replay_v2: Record<string, JsonValue> | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface EvalDatasetDraftOut extends Omit<EvalDatasetFields, "notes" | "is_active"> {
+  case_id: string;
+  source_trace_id: string;
+  source_session_id: number | null;
+  observed_answer_preview: string;
+  already_curated_case_ids: string[];
+}
+
+export interface EvalDatasetOut extends Omit<GoldenDatasetOut, "cases"> {
+  active_total: number;
+  by_source: Partial<Record<EvalDatasetSource, number>>;
+  cases: EvalDatasetItemOut[];
+}
+
+export interface EvalDatasetSyncOut {
+  imported: number;
+  total: number;
+}
+
+export interface EvalDatasetFilters {
+  domain?: EvalDatasetDomain;
+  source?: EvalDatasetSource;
+  search?: string;
+  include_inactive?: boolean;
+}
+
+export interface PlaygroundMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface PlaygroundModelsOut {
+  default_model: string;
+  models: string[];
+}
+
+export interface PlaygroundRunRequest {
+  source_trace_id?: string | null;
+  source_observation_id?: string | null;
+  messages: PlaygroundMessage[];
+  model: string;
+  temperature?: number;
+  response_format_mode?: "text" | "json_object";
+  allow_fallback?: boolean;
+}
+
+export interface PlaygroundRunOut {
+  model_requested: string;
+  model_used: string;
+  raw_output: string;
+  parsed_json: Record<string, JsonValue> | null;
+  parse_error: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_hit_rate: number;
+  latency_ms: number;
+  executed_at: string;
+}
+
 export interface EvalLayerMetric {
   pass: number;
   fail: number;

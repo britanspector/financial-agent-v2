@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Activity, ChevronDown, ChevronLeft, ChevronRight, Copy, LoaderCircle, RefreshCw, Search, Trash2 } from "lucide-react";
 import { cleanupTraces, getTraceDetail, getTraceSummary, listTraces } from "@/api/client";
+import { AddToDatasetModal } from "@/components/AddToDatasetModal";
+import { TracePlaygroundModal } from "@/components/TracePlaygroundModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -94,6 +96,7 @@ function Fields({ items }: { items: [string, ReactNode][] }) {
 }
 
 function ObservationInspector({ item, captureEnabled }: { item: AgentObservationOut; captureEnabled: boolean }) {
+  const [playgroundOpen, setPlaygroundOpen] = useState(false);
   const generation = item.obs_type === "generation";
   const messages = promptMessages(item.input_json);
   const raw = asTraceRecord(item.output_json)?.raw;
@@ -104,6 +107,8 @@ function ObservationInspector({ item, captureEnabled }: { item: AgentObservation
       <h4 className="break-all font-mono text-sm font-semibold text-slate-800">{item.name}</h4>
       <Badge variant={item.level === "ERROR" ? "danger" : item.level === "WARNING" ? "warning" : "default"}>{item.status}</Badge>
       {item.is_fallback && <Badge variant="warning">Fallback</Badge>}
+      {generation && captureEnabled && messages.length > 0 && <Button size="sm" variant="outline"
+        className="ml-auto text-indigo-700" onClick={() => setPlaygroundOpen(true)}>在 Playground 中重放</Button>}
     </div>
     <Fields items={[
       ["阶段", item.stage], ["相对开始 / 耗时", `${milliseconds(item.start_offset_ms)} / ${milliseconds(item.duration_ms)}`],
@@ -132,6 +137,7 @@ function ObservationInspector({ item, captureEnabled }: { item: AgentObservation
       {item.output_json !== null && <PayloadBlock label="输出 / JSON" value={formatTraceJson(item.output_json)} collapsible />}
     </>}
     {Object.keys(item.metadata_json).length > 0 && <PayloadBlock label="Observation 元数据" value={formatTraceJson(item.metadata_json)} collapsible />}
+    {playgroundOpen && <TracePlaygroundModal observation={item} onClose={() => setPlaygroundOpen(false)} />}
   </section>;
 }
 
@@ -139,11 +145,13 @@ interface TraceLinks {
   canOpenSession: (sessionId: number) => boolean;
   onOpenSession: (sessionId: number, messageId: number | null) => void;
   onOpenEval: (runId: number, caseResultId: number | null) => void;
+  onOpenDataset?: () => void;
 }
 
-function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval }: TraceLinks & { trace: AgentTraceDetailOut }) {
+function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval, onOpenDataset }: TraceLinks & { trace: AgentTraceDetailOut }) {
   const rows = useMemo(() => waterfallRows(trace.observations, trace.total_latency_ms), [trace]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [curating, setCurating] = useState(false);
   const selected = trace.observations.find((item) => item.observation_id === selectedId)
     ?? trace.observations.find((item) => item.obs_type === "generation") ?? rows[0]?.observation;
   const { session_id: sessionId, message_id: messageId, eval_run_id: runId, eval_case_result_id: caseResultId } = trace;
@@ -153,6 +161,7 @@ function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval }: Trace
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="mr-auto break-all text-base font-semibold text-slate-900">{trace.name}</h3>
         <TraceBadges trace={trace} />
+        <Button size="sm" variant="outline" onClick={() => setCurating(true)}>加入评测集</Button>
       </div>
       <Fields items={[
         ["Trace ID", <span className="font-mono text-xs">{trace.trace_id}</span>],
@@ -197,6 +206,7 @@ function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval }: Trace
         </div>}
     </section>
     {selected && <ObservationInspector key={selected.observation_id} item={selected} captureEnabled={trace.metadata_json.capture_payloads !== false} />}
+    {curating && <AddToDatasetModal traceId={trace.trace_id} onClose={() => setCurating(false)} onOpenDataset={onOpenDataset} />}
   </Card>;
 }
 

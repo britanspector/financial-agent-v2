@@ -3,28 +3,42 @@
 from __future__ import annotations
 
 from contextlib import aclosing
+from collections import Counter
 import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import require_policy
 from app.core.rbac import PolicyDecision
 from app.core.redis_client import CoordinationStore
-from app.db.models import AppUser, EvalCaseResult, EvalRun
+from app.db.models import AppUser, EvalCaseResult, EvalDatasetItem, EvalRun
 from app.db.session import AsyncSessionLocal, get_session, session_factory_from
+from app.eval.dataset_service import (
+    dataset_count, dataset_item_values, draft_dataset_item_from_trace, ensure_golden_seeded, export_dataset_jsonl,
+    item_to_case_dict, load_dataset_cases, select_eval_cases_from_db, sync_golden_dataset,
+)
+from app.eval.golden_dataset import DOMAINS, VERSION_REPLAY_KEYS
 from app.eval.metrics import compute_metrics
 from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
-from app.eval.runner import DOMAINS, VERSION_REPLAY_KEYS, _apply_metrics, dataset_summary, run_evaluation, select_eval_cases
+from app.eval.runner import _apply_metrics, run_evaluation
 from app.eval.worker import EvalRunWorker, _run_progress_payload, eval_cancel_key, eval_event_channel
 from app.schemas import (
     EvalAttributionUpdate,
     EvalAttributionUpdateOut,
     EvalCaseResultOut,
+    EvalDatasetDraftOut,
+    EvalDatasetItemCreate,
+    EvalDatasetItemOut,
+    EvalDatasetItemUpdate,
     EvalDatasetOut,
+    EvalDatasetSource,
+    EvalDatasetSyncOut,
     EvalRerunFailedCreate,
     EvalRubricOut,
     EvalRunCreate,
@@ -33,7 +47,7 @@ from app.schemas import (
 )
 
 from app.services.sse import with_heartbeats
-from app.services.audit import AuditService
+from app.services.audit import AuditService, record_audit
 
 SSE_HEARTBEAT_SECONDS = 15.0
 
@@ -75,8 +89,106 @@ async def list_rubrics(user: AppUser = Depends(eval_manager)):
 
 
 @router.get("/dataset", response_model=EvalDatasetOut)
-async def get_dataset(user: AppUser = Depends(eval_manager)):
-    return dataset_summary()
+async def get_dataset(
+    domain: str | None = None, source: EvalDatasetSource | None = None, search: str | None = None,
+    include_inactive: bool = False, user: AppUser = Depends(eval_manager),
+    session: AsyncSession = Depends(get_session),
+):
+    matches = await load_dataset_cases(session, active_only=False, domain=domain, source=source, search=search)
+    await session.commit()
+    active = [case for case in matches if case["is_active"]]
+    cases = matches if include_inactive else active
+    return EvalDatasetOut(
+        total=len(cases), active_total=len(active), cases=cases,
+        by_domain=dict(sorted(Counter(case["domain"] for case in cases).items())),
+        by_source=dict(Counter(case["source"] for case in cases)),
+    )
+
+
+@router.get("/dataset/draft-from-trace/{trace_id}", response_model=EvalDatasetDraftOut)
+async def get_dataset_draft(
+    trace_id: str, user: AppUser = Depends(require_policy("view:observability")),
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await draft_dataset_item_from_trace(session, trace_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Trace not found") from exc
+
+
+async def _find_dataset_item(session: AsyncSession, case_id: str) -> EvalDatasetItem:
+    row = await session.scalar(select(EvalDatasetItem).where(EvalDatasetItem.case_id == case_id))
+    if row is None:
+        raise HTTPException(404, "Evaluation dataset item not found")
+    return row
+
+
+@router.post("/dataset/items", response_model=EvalDatasetItemOut, status_code=201)
+async def create_dataset_item(
+    payload: EvalDatasetItemCreate, user: AppUser = Depends(eval_manager), session: AsyncSession = Depends(get_session),
+):
+    await ensure_golden_seeded(session)
+    row = EvalDatasetItem(**dataset_item_values(payload.model_dump()), created_by_user_id=user.id)
+    session.add(row)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Case ID already exists in the evaluation dataset") from exc
+    await record_audit(session, user.id, "create_dataset_item", row.case_id, "allow", {"source": row.source})
+    result = item_to_case_dict(row)
+    await session.commit()
+    return result
+
+
+@router.patch("/dataset/items/{case_id:path}", response_model=EvalDatasetItemOut)
+async def update_dataset_item(
+    case_id: str, payload: EvalDatasetItemUpdate, user: AppUser = Depends(eval_manager),
+    session: AsyncSession = Depends(get_session),
+):
+    await ensure_golden_seeded(session)
+    row = await _find_dataset_item(session, case_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(422, "At least one dataset field is required")
+    for key, value in dataset_item_values(changes).items():
+        setattr(row, key, value)
+    await session.flush()
+    await record_audit(session, user.id, "update_dataset_item", case_id, "allow", {"fields": list(changes)})
+    result = item_to_case_dict(row)
+    await session.commit()
+    return result
+
+
+@router.delete("/dataset/items/{case_id:path}", status_code=204)
+async def delete_dataset_item(case_id: str, user: AppUser = Depends(eval_manager), session: AsyncSession = Depends(get_session)):
+    await ensure_golden_seeded(session)
+    row = await _find_dataset_item(session, case_id)
+    await session.delete(row)
+    await record_audit(session, user.id, "delete_dataset_item", case_id, "allow")
+    await session.commit()
+    return Response(status_code=204)
+
+
+@router.post("/dataset/sync-golden", response_model=EvalDatasetSyncOut)
+async def sync_golden(user: AppUser = Depends(eval_manager), session: AsyncSession = Depends(get_session)):
+    imported = await sync_golden_dataset(session)
+    total = await dataset_count(session)
+    await record_audit(session, user.id, "sync_golden_dataset", "eval_dataset_items", "allow", {"imported": imported, "total": total})
+    await session.commit()
+    return EvalDatasetSyncOut(imported=imported, total=total)
+
+
+@router.get("/dataset/export", response_class=PlainTextResponse)
+async def export_dataset(
+    include_inactive: bool = False, user: AppUser = Depends(eval_manager), session: AsyncSession = Depends(get_session),
+):
+    content = await export_dataset_jsonl(session, active_only=not include_inactive)
+    await session.commit()
+    return PlainTextResponse(
+        content, media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="eval_dataset.jsonl"'},
+    )
 
 
 @router.get("/runs", response_model=list[EvalRunOut])
@@ -141,7 +253,9 @@ async def create_run(
             raise HTTPException(422, detail=str(exc)) from exc
         return await _detail(session, run)
 
-    cases = select_eval_cases(mode=payload.mode, domain_filter=payload.domain_filter, limit=payload.limit)
+    cases = await select_eval_cases_from_db(
+        session, mode=payload.mode, version_tag=payload.version_tag, domain_filter=payload.domain_filter, limit=payload.limit,
+    )
     rubrics = load_rubrics()
     run = EvalRun(
         name=payload.name,
@@ -239,7 +353,9 @@ async def rerun_failed_cases(
         raise HTTPException(409, detail="Parent run has zero failed or unstarted cases to rerun")
 
     parent_mode = "live_qwen" if parent.mode == "live" else parent.mode
-    cases_to_run = select_eval_cases(mode=parent_mode, case_ids=retry_case_ids)
+    cases_to_run = await select_eval_cases_from_db(
+        session, mode=parent_mode, version_tag=parent.version_tag, case_ids=retry_case_ids,
+    )
     if not cases_to_run:
         raise HTTPException(409, detail="The cases to rerun are no longer in the evaluation dataset")
     rubrics = load_rubrics()

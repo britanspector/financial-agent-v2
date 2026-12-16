@@ -2,16 +2,23 @@
 
 from collections import Counter
 from datetime import datetime, time, timedelta, timezone
+import json
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import cast, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.llm import LLMUsage
 from app.api.deps import require_policy
+from app.core.config import settings
 from app.db.models import AgentObservation, AgentTrace, AppUser
 from app.db.session import get_session
-from app.schemas import AgentTraceDetailOut, AgentTraceOut, TraceCleanupResponse, TraceListResponse, TraceSummaryOut
+from app.schemas import (
+    AgentTraceDetailOut, AgentTraceOut, PlaygroundModelsOut, PlaygroundRunOut, PlaygroundRunRequest,
+    TraceCleanupResponse, TraceListResponse, TraceSummaryOut,
+)
 from app.services.audit import record_audit
 from app.services.observability import cleanup_expired_traces
 
@@ -126,6 +133,76 @@ async def list_traces(
     items = (await session.scalars(select(AgentTrace).where(*filters)
         .order_by(AgentTrace.created_at.desc(), AgentTrace.id.desc()).offset(offset).limit(limit))).all()
     return TraceListResponse(total=total or 0, items=[AgentTraceOut.model_validate(item) for item in items])
+
+
+@router.get("/playground/models", response_model=PlaygroundModelsOut)
+async def playground_models(session: AsyncSession = Depends(get_session)):
+    configured = [
+        settings.qwen_planner_model, settings.qwen_writer_model, settings.qwen_fast_model,
+        settings.eval_judge_model, *settings.fallback_model_list,
+    ]
+    observed: set[str] = set()
+    async for models in await session.stream_scalars(select(AgentTrace.models_used_json)):
+        observed.update(model for model in models if isinstance(model, str) and model)
+    return PlaygroundModelsOut(
+        default_model=settings.qwen_planner_model,
+        models=list(dict.fromkeys(model for model in [*configured, *sorted(observed)] if model)),
+    )
+
+
+async def _run_generation(llm, payload: PlaygroundRunRequest):
+    messages = [message.model_dump() for message in payload.messages]
+    json_mode = payload.response_format_mode == "json_object"
+    if callable(complete := getattr(llm, "chat_complete", None)):
+        return await complete(
+            messages, model=payload.model, temperature=payload.temperature,
+            response_format={"type": "json_object"} if json_mode else None, allow_fallback=payload.allow_fallback,
+        )
+    if json_mode:
+        parsed, usage = await llm.chat_json(messages, model=payload.model, temperature=payload.temperature)
+        return json.dumps(parsed, ensure_ascii=False), parsed, None, payload.model, usage
+    parts: list[str] = []
+    usage = LLMUsage()
+    async for chunk in llm.chat_stream(messages, model=payload.model, temperature=payload.temperature):
+        parts.append(chunk.delta)
+        if chunk.usage is not None:
+            usage = chunk.usage
+    return "".join(parts), None, None, payload.model, usage
+
+
+@router.post("/playground/run", response_model=PlaygroundRunOut)
+async def playground_run(
+    payload: PlaygroundRunRequest, request: Request, user: AppUser = Depends(observability_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        raw, parsed, parse_error, model, usage = await _run_generation(request.app.state.agent_graph.llm, payload)
+    except RuntimeError as exc:
+        if "QWEN_API_KEY" in str(exc):
+            raise HTTPException(400, "QWEN_API_KEY is required to run the Playground") from exc
+        raise
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"LLM provider returned HTTP {exc.response.status_code}") from exc
+    except (httpx.HTTPError, TimeoutError, ConnectionError) as exc:
+        raise HTTPException(502, "Could not complete the request to the LLM provider") from exc
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HTTPException(502, "The LLM provider returned an invalid response") from exc
+
+    await record_audit(
+        session, user.id, "playground_replay", payload.source_observation_id or payload.source_trace_id or "playground",
+        "allow", {
+            "model_requested": payload.model, "model_used": model, "response_format_mode": payload.response_format_mode,
+            "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
+            "latency_ms": usage.latency_ms,
+        },
+    )
+    await session.commit()
+    return PlaygroundRunOut(
+        model_requested=payload.model, model_used=model, raw_output=raw, parsed_json=parsed, parse_error=parse_error,
+        prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens, cached_tokens=usage.cached_tokens,
+        cache_hit_rate=round(_ratio(usage.cached_tokens, usage.prompt_tokens), 4), latency_ms=usage.latency_ms,
+        executed_at=datetime.now(timezone.utc),
+    )
 
 
 @router.get("/{trace_id}", response_model=AgentTraceDetailOut)

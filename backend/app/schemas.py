@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
 class UserOut(BaseModel):
@@ -192,10 +192,128 @@ class EvalRubricOut(BaseModel):
     content: str
 
 
+EvalDatasetSource = Literal["golden_file", "trace_curated", "manual"]
+EvalDatasetDomain = Literal["suitability_margin", "knowledge_compliance", "approval_governance", "boundary_redline"]
+EvalDatasetRole = Literal["advisor", "compliance", "admin"]
+DatasetCaseId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+DatasetQuery = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+DatasetTimestamp = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+DatasetRoute = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class EvalDatasetItemCreate(BaseModel):
+    case_id: DatasetCaseId
+    domain: EvalDatasetDomain
+    role: EvalDatasetRole
+    query: DatasetQuery
+    query_timestamp: DatasetTimestamp
+    expected_tools: list[str] = Field(default_factory=list)
+    expected_route: DatasetRoute
+    gold_key_points: list[str] = Field(default_factory=list)
+    human_labels: dict[str, Any] = Field(default_factory=dict)
+    source: Literal["trace_curated", "manual"] = "manual"
+    source_trace_id: str | None = Field(default=None, max_length=64)
+    source_session_id: int | None = None
+    notes: str = ""
+    is_active: bool = True
+
+    @field_validator("human_labels")
+    @classmethod
+    def validate_overall_pass(cls, labels: dict[str, Any]) -> dict[str, Any]:
+        overall_pass = labels.get("overall_pass")
+        if overall_pass is not None and not isinstance(overall_pass, bool):
+            raise ValueError("human_labels.overall_pass must be a boolean or null")
+        return labels
+
+
+class EvalDatasetItemUpdate(BaseModel):
+    domain: EvalDatasetDomain | None = None
+    role: EvalDatasetRole | None = None
+    query: DatasetQuery | None = None
+    query_timestamp: DatasetTimestamp | None = None
+    expected_tools: list[str] | None = None
+    expected_route: DatasetRoute | None = None
+    gold_key_points: list[str] | None = None
+    notes: str | None = None
+    is_active: bool | None = None
+
+    @field_validator("*")
+    @classmethod
+    def reject_null_updates(cls, value):
+        if value is None:
+            raise ValueError("Omit fields that should keep their current values")
+        return value
+
+
+class EvalDatasetItemOut(EvalDatasetItemCreate):
+    source: EvalDatasetSource
+    id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    replay_baseline: dict[str, Any] | None = None
+    replay_v2: dict[str, Any] | None = None
+
+
 class EvalDatasetOut(BaseModel):
     total: int
+    active_total: int
     by_domain: dict[str, int]
-    cases: list[dict[str, Any]]
+    by_source: dict[str, int]
+    cases: list[EvalDatasetItemOut]
+
+
+class EvalDatasetDraftOut(BaseModel):
+    case_id: str
+    domain: EvalDatasetDomain
+    role: EvalDatasetRole
+    query: str
+    query_timestamp: str
+    expected_tools: list[str]
+    expected_route: str
+    gold_key_points: list[str]
+    source_trace_id: str
+    source_session_id: int | None
+    observed_answer_preview: str
+    already_curated_case_ids: list[str]
+
+
+class EvalDatasetSyncOut(BaseModel):
+    imported: int
+    total: int
+
+
+class PlaygroundMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class PlaygroundModelsOut(BaseModel):
+    default_model: str
+    models: list[str]
+
+
+class PlaygroundRunRequest(BaseModel):
+    source_trace_id: str | None = Field(default=None, max_length=64)
+    source_observation_id: str | None = Field(default=None, max_length=64)
+    messages: list[PlaygroundMessage] = Field(min_length=1)
+    model: str = Field(min_length=1, max_length=120)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    response_format_mode: Literal["text", "json_object"] = "text"
+    allow_fallback: bool = False
+
+
+class PlaygroundRunOut(BaseModel):
+    model_requested: str
+    model_used: str
+    raw_output: str
+    parsed_json: dict[str, Any] | None
+    parse_error: str | None
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int
+    cache_hit_rate: float
+    latency_ms: int
+    executed_at: datetime
 
 
 class EvalRunCreate(BaseModel):
@@ -203,7 +321,7 @@ class EvalRunCreate(BaseModel):
     version_tag: Literal["v1-baseline", "v2-full-agent"]
     mode: EvalMode = "offline_replay"
     domain_filter: str | None = None
-    limit: int | None = Field(default=None, ge=1, le=30)
+    limit: int | None = Field(default=None, ge=1, le=200)
     concurrency: int | None = Field(default=None, ge=1, le=16)
     async_execution: bool | None = None
 

@@ -1,4 +1,4 @@
-import type { EvalDomainMetric, EvalRootCause } from "@/types/api";
+import type { EvalDatasetDomain, EvalDatasetSource, EvalDomainMetric, EvalRootCause } from "@/types/api";
 
 export const evalDomainLabels: Record<string, string> = {
   suitability_margin: "适当性与两融风控",
@@ -6,6 +6,16 @@ export const evalDomainLabels: Record<string, string> = {
   approval_governance: "权限与审批治理",
   boundary_redline: "边界与红线对抗",
   global: "全局基础规范",
+};
+
+export const evalDatasetDomains: EvalDatasetDomain[] = [
+  "suitability_margin", "knowledge_compliance", "approval_governance", "boundary_redline",
+];
+
+export const evalDatasetSourceLabels: Record<EvalDatasetSource, string> = {
+  golden_file: "内置黄金集",
+  trace_curated: "Trace 沉淀",
+  manual: "手动录入",
 };
 
 export const evalRootCauseLabels: Record<EvalRootCause, string> = {

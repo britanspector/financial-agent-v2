@@ -39,6 +39,7 @@ export function WorkbenchPage() {
   const [activeView, setActiveView] = useState<WorkspaceView>(() => defaultViewForRole(user?.role));
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [linkedCase, setLinkedCase] = useState<{ runId: number; caseResultId: number | null }>();
+  const [datasetSelected, setDatasetSelected] = useState(false);
   const [devModeEnabled, setDevModeEnabled] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
   const [policies, setPolicies] = useState<PolicyConfigItem[]>([]);
@@ -68,6 +69,7 @@ export function WorkbenchPage() {
       setPolicies([]);
       setSelectedTraceId(null);
       setLinkedCase(undefined);
+      setDatasetSelected(false);
       setBootstrapStats(undefined);
       initialRequest.current = { key: workspaceKey, promise: getWorkbenchBootstrap() };
     }
@@ -122,6 +124,12 @@ export function WorkbenchPage() {
     if (user?.role !== "admin") return;
     setSelectedTraceId(traceId);
     setActiveView("traces");
+  }
+
+  function openDataset() {
+    setLinkedCase(undefined);
+    setDatasetSelected(true);
+    setActiveView("eval");
   }
 
   async function openTraceSession(sessionId: number, messageId: number | null) {
@@ -208,7 +216,10 @@ export function WorkbenchPage() {
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  if (item.id === "eval" && activeView !== "eval") setLinkedCase(undefined);
+                  if (item.id === "eval" && activeView !== "eval") {
+                    setLinkedCase(undefined);
+                    setDatasetSelected(false);
+                  }
                   setActiveView(item.id);
                 }}
                 className={cn(
@@ -279,7 +290,8 @@ export function WorkbenchPage() {
               onNavigate={setActiveView}
               onApprovalChanged={refreshPending}
             />
-            {drawerOpen && <InspectorDrawer isDeveloperMode={isDeveloperMode} onOpenTrace={user.role === "admin" ? openTrace : undefined} />}
+            {drawerOpen && <InspectorDrawer isDeveloperMode={isDeveloperMode}
+              onOpenTrace={user.role === "admin" ? openTrace : undefined} onOpenDataset={openDataset} />}
           </>
         )}
         {activeView === "approvals" && <ApprovalsPage onPendingCount={setPendingCount} />}
@@ -288,14 +300,19 @@ export function WorkbenchPage() {
         {activeView === "risk" && user.role !== "advisor" && <RiskTicketsPage />}
         {activeView === "eval" && user.role === "admin" && (
           <EvalDashboardPage defaultConcurrency={typeof evalConcurrency === "number" ? evalConcurrency : undefined}
-            onOpenTrace={openTrace} linkedCase={linkedCase} />
+            onOpenTrace={openTrace} linkedCase={linkedCase} datasetSelected={datasetSelected} />
         )}
         {activeView === "traces" && user.role === "admin" && (
           <TracesPage selectedTraceId={selectedTraceId} onSelectTrace={setSelectedTraceId}
             retentionDays={typeof traceRetention === "number" ? traceRetention : undefined}
             canOpenSession={(id) => useChatStore.getState().sessions.some((session) => session.id === id)}
             onOpenSession={(id, messageId) => void openTraceSession(id, messageId)}
-            onOpenEval={(runId, caseResultId) => { setLinkedCase({ runId, caseResultId }); setActiveView("eval"); }} />
+            onOpenDataset={openDataset}
+            onOpenEval={(runId, caseResultId) => {
+              setDatasetSelected(false);
+              setLinkedCase({ runId, caseResultId });
+              setActiveView("eval");
+            }} />
         )}
         {activeView === "policies" && user.role !== "advisor" && (
           <PoliciesPage

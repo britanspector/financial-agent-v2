@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Database, X } from "lucide-react";
+import { AddToDatasetModal } from "@/components/AddToDatasetModal";
 import { BudgetLatencyPanel } from "@/components/BudgetLatencyPanel";
 import { TraceGraphPanel } from "@/components/TraceGraphPanel";
 import { Badge } from "@/components/ui/badge";
@@ -31,7 +32,12 @@ export function EvidenceCard({ id, evidence, active, isDeveloperMode, anchorId }
   );
 }
 
-export function InspectorDrawer({ isDeveloperMode, onOpenTrace }: { isDeveloperMode: boolean; onOpenTrace?: (traceId: string) => void }) {
+export function InspectorDrawer({ isDeveloperMode, onOpenTrace, onOpenDataset }: {
+  isDeveloperMode: boolean;
+  onOpenTrace?: (traceId: string) => void;
+  onOpenDataset?: () => void;
+}) {
+  const [curationTraceId, setCurationTraceId] = useState<string>();
   const { drawerTab, setDrawer, messages, selectedMessageId, activeEvidenceId } = useChatStore();
   const selected = useMemo(() => {
     const assistant = messages.filter((message) => message.role === "assistant");
@@ -49,8 +55,9 @@ export function InspectorDrawer({ isDeveloperMode, onOpenTrace }: { isDeveloperM
   return (
     <aside className={cn("flex min-h-0 shrink-0 flex-col border-l border-slate-200 bg-slate-50", isDeveloperMode ? "w-[460px] xl:w-[500px]" : "w-[380px]")}>
       <div className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3"><div><h2 className="text-sm font-semibold text-slate-800">{isDeveloperMode ? "Inspector" : "证据溯源"}</h2><p className="text-xs text-slate-400">{isDeveloperMode ? "业务证据与运行观测" : "查看结论所依据的业务数据与规则"}</p></div><Button variant="ghost" size="icon" aria-label="关闭检查器" onClick={() => setDrawer(false)}><X className="size-4" /></Button></div>
-      {isDeveloperMode && traceId && onOpenTrace && <div className="border-b border-slate-100 bg-white px-4 py-2">
-        <Button size="sm" variant="outline" onClick={() => onOpenTrace(traceId)}>查看完整 Trace</Button>
+      {isDeveloperMode && traceId && <div className="flex flex-wrap gap-2 border-b border-slate-100 bg-white px-4 py-2">
+        {onOpenTrace && <Button size="sm" variant="outline" onClick={() => onOpenTrace(traceId)}>查看完整 Trace</Button>}
+        <Button size="sm" variant="outline" onClick={() => setCurationTraceId(traceId)}>沉淀为评测用例</Button>
       </div>}
       {isDeveloperMode && <div className="grid grid-cols-3 border-b border-slate-200 bg-white px-2 pt-1">{([{ id: "evidence", label: "证据溯源" }, { id: "graph", label: "执行状态图" }, { id: "budget", label: "预算与耗时分析" }] as const).map((tab) => <button key={tab.id} type="button" onClick={() => setDrawer(true, tab.id)} className={cn("border-b-2 px-1 py-2.5 text-xs font-medium transition", activeTab === tab.id ? "border-teal-600 text-teal-700" : "border-transparent text-slate-500 hover:text-slate-800")}>{tab.label}</button>)}</div>}
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -60,6 +67,8 @@ export function InspectorDrawer({ isDeveloperMode, onOpenTrace }: { isDeveloperM
         {activeTab === "graph" && isDeveloperMode && <TraceGraphPanel metadata={metadata} />}
         {activeTab === "budget" && isDeveloperMode && <BudgetLatencyPanel metadata={metadata} />}
       </div>
+      {isDeveloperMode && curationTraceId && <AddToDatasetModal traceId={curationTraceId}
+        onClose={() => setCurationTraceId(undefined)} onOpenDataset={onOpenDataset} />}
     </aside>
   );
 }
