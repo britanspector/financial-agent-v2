@@ -48,6 +48,7 @@ from app.schemas import (
 
 from app.services.sse import with_heartbeats
 from app.services.audit import AuditService, record_audit
+from app.services.prompt_service import PromptService
 
 SSE_HEARTBEAT_SECONDS = 15.0
 
@@ -73,6 +74,10 @@ def _eval_worker(request: Request) -> EvalRunWorker:
 
 def _session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
     return getattr(request.app.state, "session_factory", AsyncSessionLocal)
+
+
+def _prompt_service(request: Request) -> PromptService:
+    return getattr(request.app.state, "prompt_service", None) or PromptService(_coordination(request))
 
 
 async def _detail(session: AsyncSession, run: EvalRun) -> EvalRunDetailOut:
@@ -228,6 +233,7 @@ async def create_run(
     use_async = payload.async_execution if payload.async_execution is not None else (payload.mode == "live_qwen")
 
     policies = request.app.state.policy_service
+    prompts = _prompt_service(request)
     concurrency = payload.concurrency
     if concurrency is None:
         concurrency = await policies.get_value(session, "eval_max_concurrency")
@@ -247,6 +253,7 @@ async def create_run(
                 actor_user_id=user.id,
                 graph=graph,
                 llm=llm,
+                prompt_service=prompts,
             )
         except ValueError as exc:
             await session.rollback()
@@ -258,6 +265,7 @@ async def create_run(
     )
     rubrics = load_rubrics()
     run = EvalRun(
+        prompt_versions_json=await prompts.get_active_versions(session),
         name=payload.name,
         version_tag=payload.version_tag,
         mode=payload.mode,
@@ -363,6 +371,7 @@ async def rerun_failed_cases(
     use_async = payload.async_execution if payload.async_execution is not None else (parent_mode == "live_qwen")
 
     child = EvalRun(
+        prompt_versions_json=await _prompt_service(request).get_active_versions(session),
         name=child_name,
         version_tag=parent.version_tag,
         mode=parent_mode,

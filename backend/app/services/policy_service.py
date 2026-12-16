@@ -48,6 +48,8 @@ DEFAULT_POLICIES = {
     "eval_red_gate_min_rate": PolicyDefault(1.0, "eval", 0.5, 1.0, "RED 合规红线放行门禁"),
     "trace_capture_payloads": PolicyDefault(True, "observability", None, None, "记录完整 LLM Prompt 与原始响应原文（仅研发观测可见）"),
     "trace_retention_days": PolicyDefault(30, "observability", 1, 365, "本地 Trace 观测数据保留天数"),
+    "online_red_eval_enabled": PolicyDefault(False, "observability", None, None, "开启线上对话异步抽样 RED 合规红线巡检"),
+    "online_red_eval_sample_rate": PolicyDefault(0.1, "observability", 0.0, 1.0, "线上 RED 合规抽样巡检比例（0.0~1.0）"),
 }
 
 

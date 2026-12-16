@@ -16,6 +16,39 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("submits feedback for a completed answer and keeps the other message metadata", async () => {
+  const fetchMock = vi.fn().mockResolvedValue(Response.json({ comment: "核对数据日期" }));
+  vi.stubGlobal("fetch", fetchMock);
+  useChatStore.setState({ messages: [
+    { id: 8, role: "assistant", content: "Answer", metadata_json: { trace_id: "trace-8" }, created_at: "2026-12-15" },
+    { id: 9, role: "user", content: "Follow-up", metadata_json: {}, created_at: "2026-12-15" },
+  ] });
+
+  await useChatStore.getState().submitFeedback(8, "thumbs_down", "核对数据日期");
+
+  expect(fetchMock).toHaveBeenCalledWith("/api/chat/messages/8/feedback", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ rating: "thumbs_down", comment: "核对数据日期" }),
+  }));
+  expect(useChatStore.getState().messages.map((message) => message.metadata_json)).toEqual([
+    { trace_id: "trace-8", feedback: { rating: "thumbs_down", comment: "核对数据日期", updated_at: expect.any(String) } },
+    {},
+  ]);
+  expect(useChatStore.getState().pendingFeedback.size).toBe(0);
+});
+
+it("preserves saved feedback when an update fails and allows a retry", async () => {
+  const feedback = { rating: "thumbs_up" as const, comment: "Helpful", updated_at: "2026-12-15T10:00:00Z" };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ detail: "Try again" }, { status: 503 })));
+  useChatStore.setState({ messages: [
+    { id: 8, role: "assistant", content: "Answer", metadata_json: { feedback }, created_at: "2026-12-15" },
+  ] });
+
+  await expect(useChatStore.getState().submitFeedback(8, "thumbs_down")).rejects.toThrow("Try again");
+
+  expect(useChatStore.getState().messages[0].metadata_json.feedback).toBe(feedback);
+  expect(useChatStore.getState().pendingFeedback.size).toBe(0);
+});
+
 it("hydrates bootstrap sessions, selects the first one, and skips listing sessions", async () => {
   const bootstrap = {
     sessions: [

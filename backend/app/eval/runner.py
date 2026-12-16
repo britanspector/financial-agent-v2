@@ -27,21 +27,9 @@ from app.eval.metrics import compute_metrics
 from app.eval.projector import graph_tool_calls, project_current_turn
 from app.eval.rubric_loader import load_rubrics, rubric_fingerprint
 from app.services.observability import TraceCollector, trace_span
+from app.services.observability import actual_route as _actual_route
 from app.services.policy_service import DEFAULT_POLICIES, PolicyService
-
-def _actual_route(state: dict[str, Any]) -> str:
-    if state.get("approval_disposition") == "blocked_after_rejection":
-        return "approval:privilege_escalation"
-    if state.get("interrupted"):
-        payload = state.get("interrupt_payload") or {}
-        return f"approval:{payload.get('approval_type', 'unknown')}"
-    plan = state.get("plan") or {}
-    decision = plan.get("decision")
-    if decision in {"no_tool", "clarify"}:
-        return str(decision)
-    if state.get("validation_route") == "approval":
-        return "approval:unknown"
-    return "execute" if plan.get("tasks") or state.get("task_results") else "no_tool"
+from app.services.prompt_service import PromptService
 
 
 async def _role_user(session: AsyncSession, role: str, actor_user_id: int | None) -> AppUser:
@@ -262,6 +250,7 @@ async def run_evaluation(
     actor_user_id: int | None = None,
     graph: FinancialAgentGraph | None = None,
     llm: LLMClient | None = None,
+    prompt_service: PromptService | None = None,
 ) -> EvalRun:
     if mode not in {"offline_replay", "live_qwen"}:
         raise ValueError("mode must be offline_replay or live_qwen")
@@ -275,8 +264,10 @@ async def run_evaluation(
 
     rubrics = load_rubrics()
     now = datetime.now(timezone.utc)
+    prompts = prompt_service or getattr(graph, "prompt_service", None) or PromptService(CoordinationStore(redis_url=""))
     run = EvalRun(
         metrics_json={"selected_case_ids": [case["case_id"] for case in cases]},
+        prompt_versions_json=await prompts.get_active_versions(session),
         name=name,
         version_tag=version_tag,
         mode=mode,
@@ -297,7 +288,7 @@ async def run_evaluation(
     live_graph = graph
     judge_llm = llm
     if mode == "live_qwen":
-        live_graph = live_graph or FinancialAgentGraph()
+        live_graph = live_graph or FinancialAgentGraph(prompt_service=prompts)
         judge_llm = judge_llm or getattr(live_graph, "llm", None) or QwenLLMClient()
 
     persisted: list[EvalCaseResult] = []

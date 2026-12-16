@@ -1,7 +1,7 @@
 import { create } from "zustand";
-import { apiFetch } from "@/api/client";
+import { apiFetch, submitMessageFeedback } from "@/api/client";
 import { getActiveChatRun, resumeChatStream, stopChatStream, streamChat } from "@/api/sse";
-import type { ChatMessage, ChatStreamEvent, EvidenceMap, PendingApprovalPayload, RetrievalMode, Session, TraceNode } from "@/types/api";
+import type { ChatMessage, ChatStreamEvent, EvidenceMap, FeedbackRating, PendingApprovalPayload, RetrievalMode, Session, TraceNode } from "@/types/api";
 
 export type DrawerTab = "evidence" | "graph" | "budget";
 export interface LiveNode extends TraceNode { status: "running" | "done" | "error" }
@@ -65,6 +65,7 @@ interface ChatState {
   selectedMessageId: number | null;
   activeEvidenceId: string | null;
   error: string | null;
+  pendingFeedback: ReadonlyMap<number, symbol>;
   loadSessions: () => Promise<void>;
   hydrateSessions: (sessions: Session[]) => Promise<void>;
   createSession: () => Promise<void>;
@@ -75,6 +76,7 @@ interface ChatState {
   setDrawer: (open: boolean, tab?: DrawerTab) => void;
   inspectMessage: (messageId: number, tab?: DrawerTab, evidenceId?: string | null) => void;
   sendMessage: (message: string) => Promise<void>;
+  submitFeedback: (messageId: number, rating: FeedbackRating, comment?: string) => Promise<void>;
   resumeActiveRun: (runId: string, sessionId: number) => Promise<void>;
   stopStreaming: () => Promise<void>;
   reset: () => void;
@@ -85,6 +87,7 @@ const initialState = {
   isStreaming: false, isReconnecting: false, activeRunId: null as string | null, streamingAnswer: "", liveNodes: [] as LiveNode[],
   abortController: null as AbortController | null, drawerOpen: true, drawerTab: "evidence" as DrawerTab,
   selectedMessageId: null as number | null, activeEvidenceId: null as string | null, error: null as string | null,
+  pendingFeedback: new Map<number, symbol>(),
 };
 
 async function fetchMessages(id: number) { return apiFetch<ChatMessage[]>(`/api/sessions/${id}/messages`); }
@@ -322,6 +325,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setRetrievalMode: (retrievalMode) => set({ retrievalMode }),
   setDrawer: (drawerOpen, drawerTab) => set({ drawerOpen, ...(drawerTab ? { drawerTab } : {}) }),
   inspectMessage: (selectedMessageId, drawerTab = "evidence", activeEvidenceId = null) => set({ selectedMessageId, drawerTab, activeEvidenceId, drawerOpen: true }),
+
+  submitFeedback: async (messageId, rating, comment) => {
+    if (get().pendingFeedback.has(messageId)) return;
+    const request = Symbol();
+    set((state) => ({ pendingFeedback: new Map(state.pendingFeedback).set(messageId, request) }));
+    try {
+      const score = await submitMessageFeedback(messageId, { rating, comment });
+      if (get().pendingFeedback.get(messageId) !== request) return;
+      const feedback = { rating, comment: score.comment, updated_at: new Date().toISOString() };
+      set((state) => ({
+        messages: state.messages.map((message) => message.id === messageId
+          ? { ...message, metadata_json: { ...message.metadata_json, feedback } }
+          : message),
+      }));
+    } finally {
+      if (get().pendingFeedback.get(messageId) === request) {
+        const pendingFeedback = new Map(get().pendingFeedback);
+        pendingFeedback.delete(messageId);
+        set({ pendingFeedback });
+      }
+    }
+  },
 
   resumeActiveRun: async (runId, sessionId) => {
     if (get().isStreaming || get().activeSessionId !== sessionId) return;

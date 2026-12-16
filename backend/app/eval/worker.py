@@ -19,6 +19,7 @@ from app.eval.metrics import compute_metrics
 from app.eval.runner import _apply_metrics, complete_case_trace, evaluate_single_case, start_case_trace
 from app.services.observability import trace_span
 from app.services.policy_service import PolicyService
+from app.services.prompt_service import PromptService
 
 
 def eval_event_channel(run_id: int) -> str:
@@ -250,9 +251,10 @@ class EvalRunWorker:
         )
 
         live_graph = graph
+        prompts = getattr(graph, "prompt_service", None) or PromptService(coordination)
         judge_llm = llm
         if mode == "live_qwen":
-            live_graph = live_graph or FinancialAgentGraph()
+            live_graph = live_graph or FinancialAgentGraph(prompt_service=prompts)
             judge_llm = judge_llm or getattr(live_graph, "llm", None) or QwenLLMClient()
 
         async def cancel_requested() -> bool:
@@ -271,9 +273,13 @@ class EvalRunWorker:
             if not claim.rowcount:
                 row = await session.get(EvalRun, run_id)
                 return {"run_id": run_id, "status": row.status if row else "not_found"}
-            await session.commit()
             run = await session.get(EvalRun, run_id)
             assert run is not None
+            if not run.prompt_versions_json:
+                run.prompt_versions_json = await prompts.get_active_versions(session)
+            await session.commit()
+            if session.sync_session.expire_on_commit:
+                await session.refresh(run)
             await coordination.publish_event(
                 eval_event_channel(run_id),
                 _run_progress_payload(run, event="running" if run.status == "running" else run.status),

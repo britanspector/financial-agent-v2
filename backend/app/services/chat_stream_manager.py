@@ -15,6 +15,7 @@ from app.agent.graph import FinancialAgentGraph
 from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
 from app.db.models import AppUser, ChatMessage
 from app.services.observability import TraceCollector
+from app.services.online_eval_service import OnlineRedEvalService
 from app.services.policy_service import PolicyService
 from app.services.sse import with_heartbeats
 
@@ -76,6 +77,7 @@ class ChatStreamManager:
         session_factory: async_sessionmaker[AsyncSession],
         memory_scheduler: MemoryScheduler | None = None,
         policy_service: PolicyService | None = None,
+        online_eval_service: OnlineRedEvalService | None = None,
     ) -> str:
         run_id = uuid4().hex[:16]
         handle = _RunHandle(run_id=run_id, session_id=session_id, user_id=user.id)
@@ -177,6 +179,11 @@ class ChatStreamManager:
                     saved_id = assistant.id
                     final_status = collector.status
                     await collector.persist(session_factory, message_id=saved_id)
+                    if online_eval_service is not None and policy_service is not None and final_status == "completed":
+                        await online_eval_service.maybe_schedule(
+                            collector.trace_id, session_factory=session_factory, policy_service=policy_service,
+                            llm=getattr(graph, "llm", None),
+                        )
                     if state.get("interrupted"):
                         interrupt_payload = state.get("interrupt_payload", {})
                         await _emit("approval_required", {

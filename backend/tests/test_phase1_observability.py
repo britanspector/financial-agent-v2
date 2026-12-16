@@ -75,10 +75,13 @@ def test_sqlite_migration_round_trip_and_idempotence(tmp_path, monkeypatch):
             placeholders = ", ".join(f":{name}" for name in values)
             connection.execute(sa.text(f"INSERT INTO eval_case_results ({names}) VALUES ({placeholders})"), values)
 
-        def assert_upgraded():
+        def assert_upgraded(*, has_prompt_versions=False):
             inspector = sa.inspect(engine)
             for table in (AgentTrace.__table__, AgentObservation.__table__):
-                assert {column.name for column in table.columns} == {column["name"] for column in inspector.get_columns(table.name)}
+                expected = {column.name for column in table.columns}
+                if not has_prompt_versions:
+                    expected.discard("prompt_versions_json")
+                assert expected == {column["name"] for column in inspector.get_columns(table.name)}
                 assert {index.name for index in table.indexes} == {index["name"] for index in inspector.get_indexes(table.name)}
             indexes = inspector.get_indexes("eval_case_results")
             assert any(index["column_names"] == ["trace_id"] for index in indexes)
@@ -94,7 +97,7 @@ def test_sqlite_migration_round_trip_and_idempotence(tmp_path, monkeypatch):
         assert not {"agent_traces", "agent_observations"} & set(inspector.get_table_names())
         assert "trace_id" not in {column["name"] for column in inspector.get_columns("eval_case_results")}
         command.upgrade(config, "head")
-        assert_upgraded()
+        assert_upgraded(has_prompt_versions=True)
     finally:
         engine.dispose()
 

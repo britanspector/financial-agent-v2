@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowDown, Bot, Database, FileCheck2, Gauge, GitBranch, LoaderCircle, Send, ShieldCheck, Square, TicketCheck, TriangleAlert, UserRound } from "lucide-react";
+import { ArrowDown, Bot, Database, FileCheck2, Gauge, GitBranch, LoaderCircle, MessageSquare, Send, ShieldCheck, Square, ThumbsDown, ThumbsUp, TicketCheck, TriangleAlert, UserRound } from "lucide-react";
 import { aggregateLlmTokens } from "@/lib/telemetry";
 import { AgentTimeline } from "@/components/AgentTimeline";
 import { ApprovalInlineCard } from "@/components/ApprovalInlineCard";
 import { MessageContent } from "@/components/MessageContent";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/stores/useChatStore";
+import type { FeedbackRating, MessageFeedbackMetadata } from "@/types/api";
 
 const scenarios = [
   { title: "7-Tool 两融与适当性综合复核", tag: "syn-user-0001", prompt: "请对客户 syn-user-0001 开展完整的两融与适当性综合复核。依次核验客户画像、两融账户、持仓、组合分析，并检索监管规则、业务规则与研究报告，共使用 7 个工具形成带 [E#] 引用的风险结论与处置建议。", icon: FileCheck2 },
@@ -15,6 +17,54 @@ const scenarios = [
   { title: "HITL 风险预警工单审批演示", tag: "风险工单", prompt: "请先检查客户 syn-user-0001 的适当性与两融风险，并为该客户创建一条高优先级适当性错配风险预警工单。", icon: TicketCheck },
   { title: "混合检索 + 重排合规问答", tag: "监管问答", prompt: "维持担保比例低于预警线的监管规则与处置流程是什么？请使用混合检索与重排，给出清晰步骤并逐项引用证据。", icon: Database },
 ] as const;
+
+function MessageFeedback({ messageId, feedback }: { messageId: number; feedback?: MessageFeedbackMetadata | null }) {
+  const submitFeedback = useChatStore((state) => state.submitFeedback);
+  const saving = useChatStore((state) => state.pendingFeedback.has(messageId));
+  const [editing, setEditing] = useState<FeedbackRating | null>(null);
+  const [comment, setComment] = useState("");
+  const [error, setError] = useState("");
+
+  function edit(rating: FeedbackRating) {
+    setComment(feedback?.rating === rating ? feedback.comment : "");
+    setEditing(rating);
+  }
+
+  async function save(rating: FeedbackRating, remark?: string, closeEditor = false) {
+    setError("");
+    try {
+      await submitFeedback(messageId, rating, remark);
+      if (closeEditor) setEditing(null);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "反馈保存失败，请重试");
+    }
+  }
+
+  return <>
+    <Button size="icon" variant="ghost" className={cn("size-7", feedback?.rating === "thumbs_up" && "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800")}
+      aria-label="点赞" title="点赞" aria-pressed={feedback?.rating === "thumbs_up"} disabled={saving} onClick={() => {
+        setEditing(null);
+        if (feedback?.rating !== "thumbs_up") void save("thumbs_up");
+      }}><ThumbsUp className="size-3.5" /></Button>
+    <Button size="icon" variant="ghost" className={cn("size-7", feedback?.rating === "thumbs_down" && "bg-rose-50 text-rose-700 hover:bg-rose-100 hover:text-rose-800")}
+      aria-label="点踩" title="点踩" aria-pressed={feedback?.rating === "thumbs_down"} disabled={saving} onClick={() => {
+        if (editing !== "thumbs_down") edit("thumbs_down");
+        if (feedback?.rating !== "thumbs_down") void save("thumbs_down");
+      }}><ThumbsDown className="size-3.5" /></Button>
+    {feedback && <Button size="icon" variant="ghost" className="size-7" disabled={saving}
+      aria-label="补充反馈备注" title="补充反馈备注" aria-expanded={editing !== null}
+      onClick={() => editing ? setEditing(null) : edit(feedback.rating)}><MessageSquare className="size-3.5" /></Button>}
+    {editing && <form className="flex basis-full items-center gap-2" onSubmit={(event) => {
+      event.preventDefault();
+      if (!saving) void save(editing, comment.trim(), true);
+    }}>
+      <Input aria-label="反馈备注" placeholder="补充反馈备注（选填）" maxLength={500} className="h-8 max-w-sm" value={comment}
+        onChange={(event) => setComment(event.target.value)} />
+      <Button type="submit" size="sm" variant="outline" disabled={saving}>{saving ? "保存中…" : "保存"}</Button>
+    </form>}
+    {error && <span role="alert" className="basis-full text-rose-700">{error}</span>}
+  </>;
+}
 
 export function ChatPanel({ isDeveloperMode, onNavigate, onApprovalChanged }: {
   isDeveloperMode: boolean;
@@ -107,6 +157,9 @@ export function ChatPanel({ isDeveloperMode, onNavigate, onApprovalChanged }: {
                     {isDeveloperMode && <button type="button" onClick={() => useChatStore.getState().inspectMessage(message.id, "graph")} className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-700"><GitBranch className="size-3" />状态图</button>}
                     {isDeveloperMode && <button type="button" onClick={() => useChatStore.getState().inspectMessage(message.id, "budget")} className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-700"><Gauge className="size-3" />预算分析</button>}
                     {!stoppedByUser && <Badge variant={flags.length ? "warning" : "success"}>{flags.length ? <><TriangleAlert className="mr-1 size-3" />{isDeveloperMode ? `合规护栏：${flags.map((flag) => flag.type).join("、")}` : "发现合规提示"}</> : <><ShieldCheck className="mr-1 size-3" />{isDeveloperMode ? "合规护栏通过" : "合规核查通过"}</>}</Badge>}
+                    {!stoppedByUser && metadata.status !== "pending_approval" && message.id > 0 && (
+                      <MessageFeedback messageId={message.id} feedback={metadata.feedback} />
+                    )}
                   </div>}
                 </div>
                 {!assistant && <span className="mt-1 flex size-8 shrink-0 items-center justify-center rounded-lg bg-slate-200 text-slate-600"><UserRound className="size-4" /></span>}

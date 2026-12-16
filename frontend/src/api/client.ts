@@ -6,6 +6,10 @@ import type {
   EvalDatasetDraftOut, EvalDatasetFilters, EvalDatasetItemCreate, EvalDatasetItemOut, EvalDatasetItemUpdate,
   EvalDatasetOut, EvalDatasetSyncOut, PlaygroundModelsOut, PlaygroundRunOut, PlaygroundRunRequest,
 } from "@/types/api";
+import type {
+  MessageFeedbackRequest, PromptFamilyOut, PromptPromoteRequest, PromptTemplateOut,
+  PromptVersionCreate, TraceScoreCreate, TraceScoreOut,
+} from "@/types/api";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -66,6 +70,36 @@ export function listTraces(filters: TraceFilters = {}, signal?: AbortSignal): Pr
 
 export function getTraceDetail(traceId: string, signal?: AbortSignal): Promise<AgentTraceDetailOut> {
   return apiFetch(`/api/traces/${encodeURIComponent(traceId)}`, { signal });
+}
+
+export function createTraceScore(traceId: string, payload: TraceScoreCreate): Promise<TraceScoreOut> {
+  return apiFetch(`/api/traces/${encodeURIComponent(traceId)}/scores`, { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function runOnlineRedCheck(traceId: string): Promise<TraceScoreOut> {
+  return apiFetch(`/api/traces/${encodeURIComponent(traceId)}/online-red-check`, { method: "POST" });
+}
+
+export function listPrompts(signal?: AbortSignal): Promise<PromptFamilyOut[]> {
+  return apiFetch("/api/prompts", { signal });
+}
+
+export function listPromptVersions(name: string, signal?: AbortSignal): Promise<PromptTemplateOut[]> {
+  return apiFetch(`/api/prompts/${encodeURIComponent(name)}/versions`, { signal });
+}
+
+export function createPromptVersion(name: string, payload: PromptVersionCreate): Promise<PromptTemplateOut> {
+  return apiFetch(`/api/prompts/${encodeURIComponent(name)}/versions`, { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function promotePromptVersion(name: string, version: number, payload: PromptPromoteRequest): Promise<PromptTemplateOut> {
+  return apiFetch(`/api/prompts/${encodeURIComponent(name)}/versions/${version}/promote`, {
+    method: "POST", body: JSON.stringify(payload),
+  });
+}
+
+export function submitMessageFeedback(messageId: number, payload: MessageFeedbackRequest): Promise<TraceScoreOut> {
+  return apiFetch(`/api/chat/messages/${messageId}/feedback`, { method: "POST", body: JSON.stringify(payload) });
 }
 
 export function cleanupTraces(days?: number): Promise<TraceCleanupResponse> {

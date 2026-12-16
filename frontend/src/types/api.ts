@@ -185,6 +185,7 @@ export interface EvalKappaMetric {
 
 export interface EvalRunOut {
   id: number;
+  prompt_versions_json?: Record<string, number>;
   name: string;
   version_tag: string;
   mode: EvalMode;
@@ -569,6 +570,7 @@ export interface RiskAlertTicketItem {
 
 export interface MessageMetadata {
   trace_id?: string | null;
+  feedback?: MessageFeedbackMetadata | null;
   evidence?: EvidenceMap;
   trace?: TraceNode[];
   usage?: Partial<Usage>;
@@ -646,6 +648,69 @@ export type ChatStreamEvent = SessionInfoEvent | NodeStartEvent | NodeEndEvent |
 
 export type TraceSource = "chat" | "chat_stream" | "approval_resume" | "eval";
 export type TraceStatus = "running" | "completed" | "pending_approval" | "stopped_by_user" | "error";
+export type PromptLabel = "production" | "staging" | "draft" | "archived";
+export type FeedbackRating = "thumbs_up" | "thumbs_down";
+export type TraceScoreSource = "user" | "online_eval" | "admin";
+
+export interface PromptTemplateOut {
+  id: number;
+  name: string;
+  version: number;
+  label: PromptLabel;
+  description: string;
+  content: string;
+  sha256: string;
+  model_config_json: Record<string, JsonValue>;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface PromptFamilyOut {
+  name: string;
+  production: PromptTemplateOut | null;
+  versions: PromptTemplateOut[];
+}
+
+export interface PromptVersionCreate {
+  content: string;
+  label?: PromptLabel;
+  description?: string;
+  model_config?: Record<string, JsonValue>;
+}
+
+export interface PromptPromoteRequest { label: PromptLabel }
+
+export interface TraceScoreOut {
+  id: number;
+  trace_id: string | null;
+  observation_id: string | null;
+  message_id: number | null;
+  name: string;
+  source: TraceScoreSource;
+  value: number | null;
+  string_value: string | null;
+  comment: string;
+  metadata_json: Record<string, JsonValue>;
+  created_by_user_id: number | null;
+  created_by_username: string | null;
+  created_at: string;
+}
+
+export interface TraceScoreCreate {
+  name: string;
+  value?: number | null;
+  string_value?: string | null;
+  comment?: string;
+  observation_id?: string | null;
+}
+
+export interface MessageFeedbackRequest { rating: FeedbackRating; comment?: string }
+
+export interface MessageFeedbackMetadata {
+  rating: FeedbackRating;
+  comment: string;
+  updated_at: string;
+}
 
 export interface AgentTraceOut {
   id: number;
@@ -675,6 +740,7 @@ export interface AgentTraceOut {
   cache_hit_rate: number;
   models_used_json: string[];
   tags_json: string[];
+  prompt_versions_json?: Record<string, number>;
   metadata_json: Record<string, JsonValue>;
   error_message: string | null;
   started_at: string;
@@ -712,6 +778,7 @@ export interface AgentObservationOut {
 
 export interface AgentTraceDetailOut extends AgentTraceOut {
   observations: AgentObservationOut[];
+  scores?: TraceScoreOut[];
 }
 
 export interface TraceListResponse { total: number; items: AgentTraceOut[] }
@@ -729,6 +796,10 @@ export interface TraceSummaryOut {
   total_completion_tokens: number;
   total_cached_tokens: number;
   cache_hit_rate: number;
+  feedback_up_count?: number;
+  feedback_down_count?: number;
+  online_red_checked_count?: number;
+  online_red_fail_count?: number;
   by_source: Record<string, number>;
   by_status: Record<string, number>;
   by_model: Record<string, number>;
@@ -745,6 +816,9 @@ export interface TraceFilters {
   has_fallback?: boolean;
   has_error?: boolean;
   has_guard_flags?: boolean;
+  has_red_alert?: boolean;
+  feedback?: FeedbackRating;
+  prompt_version?: string;
   search?: string;
   min_latency_ms?: number;
   days?: number;

@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 import json
+import re
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -13,14 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.llm import LLMUsage
 from app.api.deps import require_policy
 from app.core.config import settings
-from app.db.models import AgentObservation, AgentTrace, AppUser
+from app.db.models import AgentObservation, AgentTrace, AppUser, TraceScore
 from app.db.session import get_session
 from app.schemas import (
-    AgentTraceDetailOut, AgentTraceOut, PlaygroundModelsOut, PlaygroundRunOut, PlaygroundRunRequest,
-    TraceCleanupResponse, TraceListResponse, TraceSummaryOut,
+    AgentTraceDetailOut, AgentTraceOut, FeedbackRating, PlaygroundModelsOut, PlaygroundRunOut, PlaygroundRunRequest,
+    TraceCleanupResponse, TraceListResponse, TraceScoreCreate, TraceScoreOut, TraceSummaryOut,
 )
 from app.services.audit import record_audit
 from app.services.observability import cleanup_expired_traces
+from app.services.online_eval_service import ONLINE_RED_ALERT, ONLINE_RED_CHECK
+from app.services.prompt_service import PROMPT_NAME_PATTERN
 
 observability_admin = require_policy("view:observability")
 router = APIRouter(prefix="/api/traces", tags=["traces"], dependencies=[Depends(observability_admin)])
@@ -81,7 +84,16 @@ async def trace_summary(days: int = 7, session: AsyncSession = Depends(get_sessi
     count = len(latencies)
     errors = by_status.get("error", 0)
     latencies.sort()
+    user_feedback = (TraceScore.name == "user_feedback") & (TraceScore.source == "user")
+    red_check = (TraceScore.name == ONLINE_RED_CHECK) & (TraceScore.source == "online_eval")
+    score_counts = (await session.execute(select(
+        func.count().filter(user_feedback, TraceScore.string_value == "thumbs_up").label("feedback_up_count"),
+        func.count().filter(user_feedback, TraceScore.string_value == "thumbs_down").label("feedback_down_count"),
+        func.count().filter(red_check).label("online_red_checked_count"),
+        func.count().filter(red_check, TraceScore.string_value == "RED_FAIL").label("online_red_fail_count"),
+    ).where(TraceScore.created_at >= start))).one()
     return TraceSummaryOut(
+        **score_counts._mapping,
         total_traces=count, error_traces=errors, error_rate=_ratio(errors, count),
         fallback_traces=fallbacks, fallback_rate=_ratio(fallbacks, count),
         avg_latency_ms=_ratio(sum(latencies), count),
@@ -101,11 +113,14 @@ async def list_traces(
     source: str | None = None, status: str | None = None, user_role: str | None = None,
     model: str | None = None, has_fallback: bool | None = None, has_error: bool | None = None,
     has_guard_flags: bool | None = None, search: str | None = Query(None, max_length=500),
+    has_red_alert: bool | None = None, feedback: FeedbackRating | None = None,
+    prompt_version: str | None = Query(None, max_length=111),
     min_latency_ms: int | None = Query(None, ge=0), days: int = 7,
     limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
 ):
     filters = [AgentTrace.created_at >= _window_start(days)]
+    postgres = session.get_bind().dialect.name == "postgresql"
     for column, value in ((AgentTrace.source, source), (AgentTrace.status, status), (AgentTrace.user_role, user_role)):
         if value is not None:
             filters.append(column == value)
@@ -117,11 +132,24 @@ async def list_traces(
         if flag is not None:
             filters.append(condition if flag else ~condition)
     if model is not None:
-        if session.get_bind().dialect.name == "postgresql":
-            filters.append(cast(AgentTrace.models_used_json, JSONB).contains([model]))
-        else:
-            models = func.json_each(AgentTrace.models_used_json).table_valued("value")
-            filters.append(select(1).select_from(models).where(models.c.value == model).exists())
+        filters.append(_contains_json_item(AgentTrace.models_used_json, model, postgres=postgres))
+    if has_red_alert is not None:
+        alert = _contains_json_item(AgentTrace.tags_json, ONLINE_RED_ALERT, postgres=postgres)
+        filters.append(alert if has_red_alert else ~alert)
+    if feedback is not None:
+        filters.append(select(1).where(
+            TraceScore.trace_id == AgentTrace.trace_id, TraceScore.name == "user_feedback",
+            TraceScore.source == "user", TraceScore.string_value == feedback,
+        ).exists())
+    if prompt_version is not None:
+        match = re.fullmatch(f"({PROMPT_NAME_PATTERN}):([1-9][0-9]{{0,9}})", prompt_version)
+        if match is None or int(match[2]) > 2_147_483_647:
+            raise HTTPException(422, "prompt_version must be in name:version format")
+        name, version = match[1], int(match[2])
+        filters.append(
+            cast(AgentTrace.prompt_versions_json, JSONB).contains({name: version}) if postgres
+            else AgentTrace.prompt_versions_json[name].as_integer() == version,
+        )
     if search and search.strip():
         filters.append(or_(*(column.icontains(search.strip(), autoescape=True) for column in (
             AgentTrace.trace_id, AgentTrace.name, AgentTrace.username, AgentTrace.thread_id,
@@ -133,6 +161,13 @@ async def list_traces(
     items = (await session.scalars(select(AgentTrace).where(*filters)
         .order_by(AgentTrace.created_at.desc(), AgentTrace.id.desc()).offset(offset).limit(limit))).all()
     return TraceListResponse(total=total or 0, items=[AgentTraceOut.model_validate(item) for item in items])
+
+
+def _contains_json_item(column, value: str, *, postgres: bool):
+    if postgres:
+        return cast(column, JSONB).contains([value])
+    items = func.json_each(column).table_valued("value")
+    return select(1).select_from(items).where(items.c.value == value).exists()
 
 
 @router.get("/playground/models", response_model=PlaygroundModelsOut)
@@ -207,13 +242,55 @@ async def playground_run(
 
 @router.get("/{trace_id}", response_model=AgentTraceDetailOut)
 async def trace_detail(trace_id: str, session: AsyncSession = Depends(get_session)):
-    row = await session.scalar(select(AgentTrace).where(AgentTrace.trace_id == trace_id))
-    if row is None:
-        raise HTTPException(404, "Trace not found")
+    row = await _get_trace(session, trace_id)
     observations = (await session.scalars(select(AgentObservation)
         .where(AgentObservation.trace_id == trace_id)
         .order_by(AgentObservation.sequence, AgentObservation.id))).all()
-    return AgentTraceDetailOut(**AgentTraceOut.model_validate(row).model_dump(), observations=observations)
+    scores = (await session.scalars(select(TraceScore).where(TraceScore.trace_id == trace_id)
+        .order_by(TraceScore.created_at.desc(), TraceScore.id.desc()))).all()
+    return AgentTraceDetailOut(**AgentTraceOut.model_validate(row).model_dump(), observations=observations, scores=scores)
+
+
+async def _get_trace(session: AsyncSession, trace_id: str) -> AgentTrace:
+    trace = await session.scalar(select(AgentTrace).where(AgentTrace.trace_id == trace_id))
+    if trace is None:
+        raise HTTPException(404, "Trace not found")
+    return trace
+
+
+@router.post("/{trace_id}/scores", response_model=TraceScoreOut)
+async def create_trace_score(
+    trace_id: str, payload: TraceScoreCreate, user: AppUser = Depends(observability_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    trace = await _get_trace(session, trace_id)
+    if payload.observation_id is not None and await session.scalar(select(AgentObservation.id).where(
+        AgentObservation.trace_id == trace_id, AgentObservation.observation_id == payload.observation_id,
+    )) is None:
+        raise HTTPException(404, "Observation not found on trace")
+    row = TraceScore(
+        **payload.model_dump(), trace_id=trace_id, message_id=trace.message_id, source="admin",
+        created_by_user_id=user.id, created_by_username=user.username,
+    )
+    session.add(row)
+    await record_audit(session, user.id, "create_trace_score", f"trace:{trace_id}", "allow", {
+        "name": payload.name, "observation_id": payload.observation_id,
+    })
+    await session.commit()
+    return row
+
+
+@router.post("/{trace_id}/online-red-check", response_model=TraceScoreOut)
+async def online_red_check(
+    trace_id: str, request: Request, user: AppUser = Depends(observability_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await request.app.state.online_eval_service.evaluate_trace_red(
+            session, trace_id=trace_id, actor=user, llm=getattr(request.app.state.agent_graph, "llm", None),
+        )
+    except KeyError as exc:
+        raise HTTPException(404, "Trace not found") from exc
 
 
 @router.post("/cleanup", response_model=TraceCleanupResponse)

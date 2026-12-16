@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Activity, ChevronDown, ChevronLeft, ChevronRight, Copy, LoaderCircle, RefreshCw, Search, Trash2 } from "lucide-react";
-import { cleanupTraces, getTraceDetail, getTraceSummary, listTraces } from "@/api/client";
+import { Activity, ChevronDown, ChevronLeft, ChevronRight, Copy, LoaderCircle, RefreshCw, Search, ShieldCheck, ThumbsDown, ThumbsUp, Trash2, X } from "lucide-react";
+import { cleanupTraces, createTraceScore, getTraceDetail, getTraceSummary, listTraces, runOnlineRedCheck } from "@/api/client";
 import { AddToDatasetModal } from "@/components/AddToDatasetModal";
 import { TracePlaygroundModal } from "@/components/TracePlaygroundModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { formatPromptVersionTag, promptVersionPairs, summarizeTraceScores } from "@/lib/governanceHelpers";
 import { asTraceRecord, formatTraceJson, promptMessages, waterfallRows } from "@/lib/traceTree";
 import { cn } from "@/lib/utils";
-import type { AgentObservationOut, AgentTraceDetailOut, AgentTraceOut, TraceFilters, TraceListResponse, TraceSource, TraceStatus, TraceSummaryOut } from "@/types/api";
+import type { AgentObservationOut, AgentTraceDetailOut, AgentTraceOut, FeedbackRating, TraceFilters, TraceListResponse, TraceScoreCreate, TraceScoreOut, TraceScoreSource, TraceSource, TraceStatus, TraceSummaryOut } from "@/types/api";
 
 const sources: Record<TraceSource, string> = {
   chat: "对话", chat_stream: "流式对话", approval_resume: "审批恢复", eval: "评测",
@@ -27,6 +28,7 @@ const pageSize = 50;
 const integer = new Intl.NumberFormat("zh-CN");
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 const timestamp = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium" });
+const scoreSources: Record<TraceScoreSource, string> = { user: "用户反馈", online_eval: "线上巡检", admin: "人工评分" };
 
 function milliseconds(value: number) {
   return `${integer.format(Math.round(value))} ms`;
@@ -34,7 +36,10 @@ function milliseconds(value: number) {
 
 function TraceBadges({ trace }: { trace: AgentTraceOut }) {
   const [label, variant] = statuses[trace.status];
-  return <><Badge>{sources[trace.source]}</Badge><Badge variant={variant}>{label}</Badge></>;
+  return <>
+    <Badge>{sources[trace.source]}</Badge><Badge variant={variant}>{label}</Badge>
+    {trace.tags_json.includes("online_red_alert") && <Badge variant="danger">RED 告警</Badge>}
+  </>;
 }
 
 function TraceMetrics({ summary }: { summary: TraceSummaryOut | null }) {
@@ -44,8 +49,12 @@ function TraceMetrics({ summary }: { summary: TraceSummaryOut | null }) {
     ["Fallback 命中率", summary && percent.format(summary.fallback_rate)],
     ["P50 / P95 耗时", summary && `${milliseconds(summary.p50_latency_ms)} / ${milliseconds(summary.p95_latency_ms)}`],
     ["总 Token / Cache 命中率", summary && `${integer.format(summary.total_prompt_tokens + summary.total_completion_tokens)} / ${percent.format(summary.cache_hit_rate)}`],
-  ];
-  return <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+    ["用户反馈（赞 / 踩）", summary?.feedback_up_count != null && summary.feedback_down_count != null
+      ? <><span className="text-emerald-700">{integer.format(summary.feedback_up_count)}</span> / <span className="text-rose-700">{integer.format(summary.feedback_down_count)}</span></> : null],
+    ["线上 RED 巡检（通过 / 告警）", summary?.online_red_checked_count != null && summary.online_red_fail_count != null
+      ? <><span className="text-emerald-700">{integer.format(summary.online_red_checked_count - summary.online_red_fail_count)}</span> / <span className="text-rose-700">{integer.format(summary.online_red_fail_count)}</span></> : null],
+  ] satisfies [string, ReactNode][];
+  return <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7">
     {metrics.map(([label, value]) => <Card key={label} className="p-4">
       <p className="text-xs font-medium text-slate-500">{label}</p>
       <p className="mt-2 text-lg font-semibold text-slate-900">{value ?? "—"}</p>
@@ -148,21 +157,129 @@ interface TraceLinks {
   onOpenDataset?: () => void;
 }
 
-function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval, onOpenDataset }: TraceLinks & { trace: AgentTraceDetailOut }) {
+function ScoreRow({ score, latest }: { score: TraceScoreOut; latest: boolean }) {
+  const feedback = score.source === "user" && score.name === "user_feedback";
+  const redCheck = score.source === "online_eval" && score.name === "online_red_check";
+  return <li className="space-y-1.5 px-3 py-2.5">
+    <div className="flex flex-wrap items-center gap-2">
+      <Badge>{scoreSources[score.source]}</Badge>
+      {feedback && (score.string_value === "thumbs_up" ? <Badge variant="success"><ThumbsUp className="mr-1 size-3" />点赞</Badge>
+        : <Badge variant="danger"><ThumbsDown className="mr-1 size-3" />点踩</Badge>)}
+      {redCheck && <Badge variant={score.string_value === "RED_FAIL" ? "danger" : "success"}>{score.string_value}</Badge>}
+      {!feedback && !redCheck && <span className="break-all text-sm font-medium text-slate-800">{score.name}</span>}
+      {!feedback && !redCheck && score.value !== null && <Badge variant="info">{score.value}</Badge>}
+      {!feedback && !redCheck && score.string_value && <Badge className="break-all">{score.string_value}</Badge>}
+      {latest && <span className="text-xs text-slate-500">最新</span>}
+      <span className="ml-auto break-words text-xs text-slate-500">
+        {score.created_by_username && `${score.created_by_username} · `}{timestamp.format(new Date(score.created_at))}
+      </span>
+    </div>
+    {score.comment && <p className="whitespace-pre-wrap break-words text-sm text-slate-700">{score.comment}</p>}
+  </li>;
+}
+
+function TraceScores({ scores, onSave, busy }: {
+  scores: readonly TraceScoreOut[];
+  onSave: (payload: TraceScoreCreate) => Promise<boolean>;
+  busy: boolean;
+}) {
+  const [name, setName] = useState("");
+  const [numeric, setNumeric] = useState("");
+  const [text, setText] = useState("");
+  const [comment, setComment] = useState("");
+  const { latestFeedback, latestRedCheck, otherScores } = summarizeTraceScores(scores);
+  const featured = [latestFeedback, latestRedCheck].filter((score) => score !== undefined);
+  const overviewIds = new Set([...featured, ...otherScores].map((score) => score.id));
+  const history = scores.filter((score) => !overviewIds.has(score.id));
+  const value = numeric === "" ? null : Number(numeric);
+  const valid = Boolean(name.trim()) && (value === null || Number.isFinite(value));
+
+  async function save() {
+    if (busy || !valid) return;
+    if (await onSave({ name: name.trim(), value, string_value: text.trim() || null, comment: comment.trim() })) {
+      setName("");
+      setNumeric("");
+      setText("");
+      setComment("");
+    }
+  }
+
+  return <section className="space-y-3 border-b border-slate-100 p-4">
+    <h4 className="text-sm font-semibold text-slate-900">评分与反馈（Scores）</h4>
+    {scores.length > 0 ? <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+      {featured.map((score) => <ScoreRow key={score.id} score={score} latest />)}
+      {[...history, ...otherScores].map((score) => <ScoreRow key={score.id} score={score} latest={false} />)}
+    </ul> : <p className="text-sm text-slate-500">暂无评分与反馈</p>}
+    <details className="group rounded-lg border border-slate-200 bg-slate-50 p-3">
+      <summary className="flex cursor-pointer items-center gap-1 text-sm font-medium text-indigo-700">
+        <ChevronDown className="size-4 group-open:rotate-180" />添加人工评分
+      </summary>
+      <form className="mt-3 grid gap-2 sm:grid-cols-2" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+        <label className="space-y-1 text-xs font-medium text-slate-600">
+          <span>评分名称</span><Input required maxLength={80} value={name} disabled={busy} onChange={(event) => setName(event.target.value)} />
+        </label>
+        <label className="space-y-1 text-xs font-medium text-slate-600">
+          <span>数值（选填）</span><Input type="number" step="any" value={numeric} disabled={busy} onChange={(event) => setNumeric(event.target.value)} />
+        </label>
+        <label className="space-y-1 text-xs font-medium text-slate-600">
+          <span>文本值（选填）</span><Input maxLength={64} value={text} disabled={busy} onChange={(event) => setText(event.target.value)} />
+        </label>
+        <label className="space-y-1 text-xs font-medium text-slate-600">
+          <span>备注（选填）</span><Input value={comment} disabled={busy} onChange={(event) => setComment(event.target.value)} />
+        </label>
+        <Button size="sm" type="submit" className="justify-self-start" disabled={busy || !valid}>保存评分</Button>
+      </form>
+    </details>
+  </section>;
+}
+
+function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval, onOpenDataset, onScoresChanged }: TraceLinks & {
+  trace: AgentTraceDetailOut;
+  onScoresChanged: () => void;
+}) {
   const rows = useMemo(() => waterfallRows(trace.observations, trace.total_latency_ms), [trace]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [curating, setCurating] = useState(false);
+  const [scoring, setScoring] = useState<"red" | "admin" | null>(null);
+  const [scoreError, setScoreError] = useState("");
   const selected = trace.observations.find((item) => item.observation_id === selectedId)
     ?? trace.observations.find((item) => item.obs_type === "generation") ?? rows[0]?.observation;
   const { session_id: sessionId, message_id: messageId, eval_run_id: runId, eval_case_result_id: caseResultId } = trace;
   const route = trace.metadata_json.actual_route ?? trace.metadata_json.route;
+  const promptVersions = promptVersionPairs(trace.prompt_versions_json);
+
+  async function scoreTrace(payload?: TraceScoreCreate) {
+    if (scoring) return false;
+    setScoring(payload ? "admin" : "red");
+    setScoreError("");
+    try {
+      if (payload) await createTraceScore(trace.trace_id, payload);
+      else await runOnlineRedCheck(trace.trace_id);
+      onScoresChanged();
+      return true;
+    } catch (error) {
+      setScoreError(error instanceof Error ? error.message : "评分请求失败");
+      return false;
+    } finally {
+      setScoring(null);
+    }
+  }
+
   return <Card className="min-w-0 overflow-hidden">
     <header className="space-y-3 border-b border-slate-100 p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="mr-auto break-all text-base font-semibold text-slate-900">{trace.name}</h3>
         <TraceBadges trace={trace} />
+        <Button size="sm" variant="outline" disabled={scoring !== null} onClick={() => void scoreTrace()}>
+          {scoring === "red" ? <LoaderCircle className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
+          {scoring === "red" ? "正在巡检…" : "立即 RED 巡检"}
+        </Button>
         <Button size="sm" variant="outline" onClick={() => setCurating(true)}>加入评测集</Button>
       </div>
+      {promptVersions.length > 0 && <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-xs text-slate-500">Prompt 快照</span>
+        {promptVersions.map(([name, version]) => <Badge key={name} variant="info" className="font-mono">{formatPromptVersionTag(name, version)}</Badge>)}
+      </div>}
       <Fields items={[
         ["Trace ID", <span className="font-mono text-xs">{trace.trace_id}</span>],
         ["路由", typeof route === "string" ? route : null],
@@ -182,6 +299,8 @@ function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval, onOpenD
       ]} />
       {trace.error_message && <p role="alert" className="break-words rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{trace.error_message}</p>}
     </header>
+    {scoreError && <p role="alert" className="mx-4 mt-3 rounded-lg bg-rose-50 p-3 text-sm text-rose-700">{scoreError}</p>}
+    <TraceScores scores={trace.scores ?? []} busy={scoring !== null} onSave={scoreTrace} />
     <section aria-label="执行瀑布图" className="p-4">
       <h4 className="mb-2 text-sm font-semibold text-slate-900">执行瀑布图</h4>
       {rows.length === 0 ? <p className="text-sm text-slate-500">此 Trace 暂无 Observation</p> :
@@ -211,9 +330,10 @@ function TraceDetail({ trace, canOpenSession, onOpenSession, onOpenEval, onOpenD
 }
 
 export function TracesPage({
-  selectedTraceId, onSelectTrace, retentionDays, ...links
-}: TraceLinks & { selectedTraceId: string | null; onSelectTrace: (id: string) => void; retentionDays?: number }) {
-  const [filters, setFilters] = useState<TraceFilters>({ days: 7, limit: pageSize, offset: 0 });
+  selectedTraceId, onSelectTrace, retentionDays, initialPromptVersion, ...links
+}: TraceLinks & { selectedTraceId: string | null; onSelectTrace: (id: string) => void; retentionDays?: number; initialPromptVersion?: string }) {
+  const [filters, setFilters] = useState<TraceFilters>({ days: 7, limit: pageSize, offset: 0, prompt_version: initialPromptVersion });
+  const [promptVersion, setPromptVersion] = useState(initialPromptVersion ?? "");
   const [query, setQuery] = useState("");
   const [revision, setRevision] = useState(0);
   const [summary, setSummary] = useState<TraceSummaryOut | null>(null);
@@ -249,9 +369,10 @@ export function TracesPage({
   useEffect(() => {
     if (!selectedTraceId) return;
     const controller = new AbortController();
-    setDetail(null);
     setDetailError("");
-    void getTraceDetail(selectedTraceId, controller.signal).then(setDetail, (error: Error) => {
+    void getTraceDetail(selectedTraceId, controller.signal).then((result) => {
+      if (!controller.signal.aborted) setDetail(result);
+    }, (error: Error) => {
       if (!controller.signal.aborted) setDetailError(error.message);
     });
     return () => controller.abort();
@@ -311,6 +432,23 @@ export function TracesPage({
         <label className="flex items-center gap-1.5 px-1 text-sm text-slate-600">
           <input type="checkbox" checked={!!filters.has_fallback} onChange={(event) => filter({ has_fallback: event.target.checked || undefined })} />仅看 Fallback
         </label>
+        <label className="flex items-center gap-1.5 px-1 text-sm text-slate-600">
+          <input type="checkbox" checked={!!filters.has_red_alert} onChange={(event) => filter({ has_red_alert: event.target.checked || undefined })} />仅看 RED 告警
+        </label>
+        <select aria-label="用户反馈" className={selectStyle} value={filters.feedback ?? ""}
+          onChange={(event) => filter({ feedback: (event.target.value as FeedbackRating) || undefined })}>
+          <option value="">全部反馈</option><option value="thumbs_up">点赞</option><option value="thumbs_down">点踩</option>
+        </select>
+        <form className="flex items-center gap-1" onSubmit={(event) => {
+          event.preventDefault();
+          filter({ prompt_version: promptVersion.trim() || undefined });
+        }}>
+          <Input aria-label="Prompt 版本" placeholder="Prompt 版本（planner:2）" className="h-9 w-48 text-sm" value={promptVersion}
+            onChange={(event) => setPromptVersion(event.target.value)} />
+          <Button size="sm" type="submit" variant="outline">筛选</Button>
+          {(promptVersion || filters.prompt_version) && <Button variant="ghost" size="icon" aria-label="清除 Prompt 版本"
+            onClick={() => { setPromptVersion(""); filter({ prompt_version: undefined }); }}><X className="size-4" /></Button>}
+        </form>
         <form className="flex min-w-52 flex-1 items-center gap-1" onSubmit={(event) => { event.preventDefault(); filter({ search: query.trim() }); }}>
           <Input aria-label="搜索 Trace" placeholder="Trace ID / 提问 / 回复" type="search" value={query} onChange={(event) => { setQuery(event.target.value); if (!event.target.value) filter({ search: undefined }); }} />
           <Button type="submit" variant="ghost" size="icon" aria-label="搜索"><Search className="size-4" /></Button>
@@ -334,6 +472,7 @@ export function TracesPage({
                 <TraceBadges trace={trace} />
                 {trace.fallback_count > 0 && <Badge variant="warning">Fallback {trace.fallback_count}</Badge>}
                 {trace.guard_flag_count > 0 && <Badge variant="warning">Guard {trace.guard_flag_count}</Badge>}
+                {promptVersionPairs(trace.prompt_versions_json).map(([name, version]) => <Badge key={name} className="font-mono">{formatPromptVersionTag(name, version)}</Badge>)}
               </span>
               <span className="block truncate text-sm font-medium text-slate-800">{trace.input_preview || trace.output_preview || trace.name}</span>
               <span className="block truncate text-xs text-slate-500">{[trace.username, trace.user_role, timestamp.format(new Date(trace.created_at))].filter(Boolean).join(" · ")}</span>
@@ -347,7 +486,10 @@ export function TracesPage({
               onClick={() => setFilters({ ...filters, offset: offset + pageSize })}><ChevronRight className="size-4" /></Button>
           </div>}
         </Card>
-        {detail?.trace_id === selectedTraceId ? <TraceDetail key={detail.trace_id} trace={detail} {...links} /> :
+        {detail?.trace_id === selectedTraceId ? <div className="min-w-0 space-y-2">
+          {detailError && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-700">{detailError}</p>}
+          <TraceDetail key={detail.trace_id} trace={detail} {...links} onScoresChanged={() => setRevision((current) => current + 1)} />
+        </div> :
           <Card className="p-8 text-center text-sm text-slate-500">
             {detailError ? <p role="alert" className="text-rose-700">{detailError}</p> : selectedTraceId ? "正在加载 Trace 详情…" : "选择一条 Trace 查看详情"}
           </Card>}

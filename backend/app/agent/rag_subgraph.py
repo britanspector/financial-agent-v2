@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
@@ -10,7 +10,16 @@ from pydantic import BaseModel, Field
 from app.agent.llm import LLMClient, LLMUsage
 from app.core.config import settings
 from app.services.knowledge import Evidence, KnowledgeService, RetrievalMode, SearchResponse
-from app.services.observability import trace_span
+from app.services.observability import trace_prompt, trace_span
+
+if TYPE_CHECKING:
+    from app.services.prompt_service import PromptService
+
+RAG_GRADE_SYSTEM_PROMPT = (
+    "Judge whether the evidence sufficiently addresses the query. Return JSON with sufficient (bool), reason (str), "
+    "suggested_query (str or null). If evidence is already reasonably relevant to the domain topic, set "
+    "sufficient=true rather than over-rewriting."
+)
 
 
 class RelevanceGrade(BaseModel):
@@ -48,9 +57,12 @@ class RAGState(TypedDict, total=False):
 
 
 class RAGSubgraph:
-    def __init__(self, knowledge: KnowledgeService, llm: LLMClient) -> None:
+    def __init__(
+        self, knowledge: KnowledgeService, llm: LLMClient, *, prompt_service: PromptService | None = None,
+    ) -> None:
         self.knowledge = knowledge
         self.llm = llm
+        self.prompt_service = prompt_service
         builder = StateGraph(RAGState)
         builder.add_node("retrieve", self._retrieve)
         builder.add_node("grade_relevance", self._grade)
@@ -91,14 +103,19 @@ class RAGSubgraph:
                     "grade_reason": "no_relevant_chunks_above_confidence_threshold",
                     "suggested_query": None,
                 }
-            payload, usage = await self.llm.chat_json(
-                [
-                    {"role": "system", "content": "Judge whether the evidence sufficiently addresses the query. Return JSON with sufficient (bool), reason (str), suggested_query (str or null). If evidence is already reasonably relevant to the domain topic, set sufficient=true rather than over-rewriting."},
-                    {"role": "user", "content": str({"query": state["original_query"], "current_query": state["query"], "low_confidence": state.get("low_confidence", False), "evidence": excerpts})},
-                ],
-                model=settings.qwen_fast_model,
-                temperature=0.0,
-            )
+            content, version = RAG_GRADE_SYSTEM_PROMPT, 1
+            if self.prompt_service is not None:
+                prompt = await self.prompt_service.get_active_prompt(None, "rag_grade")
+                content, version = prompt.content, prompt.version
+            with trace_prompt("rag_grade", version):
+                payload, usage = await self.llm.chat_json(
+                    [
+                        {"role": "system", "content": content},
+                        {"role": "user", "content": str({"query": state["original_query"], "current_query": state["query"], "low_confidence": state.get("low_confidence", False), "evidence": excerpts})},
+                    ],
+                    model=settings.qwen_fast_model,
+                    temperature=0.0,
+                )
             grade = RelevanceGrade.model_validate(payload)
             total = LLMUsage.model_validate(state.get("usage", {})) + usage
             source_type = state.get("source_type") or "all"

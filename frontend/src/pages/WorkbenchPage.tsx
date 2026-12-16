@@ -12,13 +12,14 @@ import { AuditLogPage } from "@/pages/AuditLogPage";
 import { EvalDashboardPage } from "@/pages/EvalDashboardPage";
 import { MemoriesPage } from "@/pages/MemoriesPage";
 import { PoliciesPage } from "@/pages/PoliciesPage";
+import { PromptsPage } from "@/pages/PromptsPage";
 import { TracesPage } from "@/pages/TracesPage";
 import { RiskTicketsPage } from "@/pages/RiskTicketsPage";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useChatStore } from "@/stores/useChatStore";
 import type { PolicyConfigItem, RetrievalMode, UserRole, WorkbenchBootstrapResponse } from "@/types/api";
 
-type WorkspaceView = "chat" | "memories" | "approvals" | "audit" | "risk" | "eval" | "policies" | "traces";
+type WorkspaceView = "chat" | "memories" | "approvals" | "audit" | "risk" | "eval" | "policies" | "traces" | "prompts";
 
 function defaultViewForRole(role?: UserRole): WorkspaceView {
   if (role === "compliance") return "approvals";
@@ -29,7 +30,7 @@ function defaultViewForRole(role?: UserRole): WorkspaceView {
 function allowedViewsForRole(role?: UserRole): Set<WorkspaceView> {
   if (role === "advisor") return new Set(["chat", "memories", "approvals"]);
   if (role === "compliance") return new Set(["approvals", "audit", "risk", "chat", "memories", "policies"]);
-  if (role === "admin") return new Set(["eval", "chat", "approvals", "audit", "risk", "memories", "policies", "traces"]);
+  if (role === "admin") return new Set(["eval", "chat", "approvals", "audit", "risk", "memories", "policies", "traces", "prompts"]);
   return new Set(["chat"]);
 }
 
@@ -38,6 +39,7 @@ export function WorkbenchPage() {
   const { loadSessions, hydrateSessions, reset, retrievalMode, setRetrievalMode, drawerOpen, setDrawer } = useChatStore();
   const [activeView, setActiveView] = useState<WorkspaceView>(() => defaultViewForRole(user?.role));
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const [tracePromptVersion, setTracePromptVersion] = useState<string>();
   const [linkedCase, setLinkedCase] = useState<{ runId: number; caseResultId: number | null }>();
   const [datasetSelected, setDatasetSelected] = useState(false);
   const [devModeEnabled, setDevModeEnabled] = useState(true);
@@ -68,6 +70,7 @@ export function WorkbenchPage() {
       setPendingCount(0);
       setPolicies([]);
       setSelectedTraceId(null);
+      setTracePromptVersion(undefined);
       setLinkedCase(undefined);
       setDatasetSelected(false);
       setBootstrapStats(undefined);
@@ -123,6 +126,14 @@ export function WorkbenchPage() {
   function openTrace(traceId: string) {
     if (user?.role !== "admin") return;
     setSelectedTraceId(traceId);
+    setTracePromptVersion(undefined);
+    setActiveView("traces");
+  }
+
+  function openTracesByPromptVersion(promptVersion: string) {
+    if (user?.role !== "admin") return;
+    setSelectedTraceId(null);
+    setTracePromptVersion(promptVersion);
     setActiveView("traces");
   }
 
@@ -181,7 +192,7 @@ export function WorkbenchPage() {
             { id: "memories", label: "长期记忆" },
           ];
 
-  if (user.role === "admin") nav.splice(1, 0, { id: "traces", label: "观测中心" });
+  if (user.role === "admin") nav.splice(1, 0, { id: "traces", label: "观测中心" }, { id: "prompts", label: "Prompt 管理" });
   if (user.role !== "advisor") nav.push({ id: "policies", label: "策略配置" });
 
   return (
@@ -220,6 +231,7 @@ export function WorkbenchPage() {
                     setLinkedCase(undefined);
                     setDatasetSelected(false);
                   }
+                  if (item.id === "traces" && activeView !== "traces") setTracePromptVersion(undefined);
                   setActiveView(item.id);
                 }}
                 className={cn(
@@ -303,7 +315,7 @@ export function WorkbenchPage() {
             onOpenTrace={openTrace} linkedCase={linkedCase} datasetSelected={datasetSelected} />
         )}
         {activeView === "traces" && user.role === "admin" && (
-          <TracesPage selectedTraceId={selectedTraceId} onSelectTrace={setSelectedTraceId}
+          <TracesPage selectedTraceId={selectedTraceId} onSelectTrace={setSelectedTraceId} initialPromptVersion={tracePromptVersion}
             retentionDays={typeof traceRetention === "number" ? traceRetention : undefined}
             canOpenSession={(id) => useChatStore.getState().sessions.some((session) => session.id === id)}
             onOpenSession={(id, messageId) => void openTraceSession(id, messageId)}
@@ -314,6 +326,7 @@ export function WorkbenchPage() {
               setActiveView("eval");
             }} />
         )}
+        {activeView === "prompts" && user.role === "admin" && <PromptsPage key={workspaceKey} onFilterTraces={openTracesByPromptVersion} />}
         {activeView === "policies" && user.role !== "advisor" && (
           <PoliciesPage
             key={workspaceKey}

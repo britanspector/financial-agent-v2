@@ -12,7 +12,7 @@ from contextlib import aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from langgraph.checkpoint.memory import MemorySaver
@@ -41,8 +41,11 @@ from app.services.cache_service import SingleflightCache
 from app.services.client_data import SUITABILITY_FIELDS, ClientDataService
 from app.services.knowledge import KnowledgeService
 from app.services.market_data import MarketDataService
-from app.services.observability import TraceCollector, get_active_collector, trace_span
+from app.services.observability import TraceCollector, get_active_collector, trace_prompt, trace_span
 from app.services.policy_service import PolicyService
+
+if TYPE_CHECKING:
+    from app.services.prompt_service import PromptService
 
 TokenCallback = Callable[[str], Awaitable[None] | None]
 EventCallback = Callable[[str, str, dict[str, Any]], Awaitable[None] | None]
@@ -188,12 +191,14 @@ class FinancialAgentGraph:
         recent_turn_limit: int = 12,
         client_cache: SingleflightCache | None = None,
         policy_service: PolicyService | None = None,
+        prompt_service: PromptService | None = None,
     ) -> None:
         self.llm = llm or QwenLLMClient()
         self.knowledge = knowledge or KnowledgeService()
         self.context_manager = ContextManager(llm=self.llm)
         self.memory_store = MemoryStoreService()
-        self.rag = RAGSubgraph(self.knowledge, self.llm)
+        self.prompt_service = prompt_service
+        self.rag = RAGSubgraph(self.knowledge, self.llm, prompt_service=prompt_service)
         self.tools = ToolCatalog(
             self.rag, market_data=market_data, client_data=ClientDataService(client_cache, policy_service),
         )
@@ -362,12 +367,14 @@ class FinancialAgentGraph:
         collector.attach_user(runtime.user)
         token = _runtime.set(runtime)
         try:
-            with collector.activate() if owns_trace else nullcontext(), collector.span(name):
-                result = await self.graph.ainvoke(inputs, config={"configurable": {"thread_id": thread_id}})
-                state = _with_interrupt_marker(result)
-                collector.apply_state(state)
-                state["trace_id"] = collector.trace_id
-                return state
+            snapshot = self.prompt_service.production_snapshot(runtime.session) if self.prompt_service else nullcontext()
+            async with snapshot:
+                with collector.activate() if owns_trace else nullcontext(), collector.span(name):
+                    result = await self.graph.ainvoke(inputs, config={"configurable": {"thread_id": thread_id}})
+                    state = _with_interrupt_marker(result)
+                    collector.apply_state(state)
+                    state["trace_id"] = collector.trace_id
+                    return state
         except asyncio.CancelledError:
             collector.status = "stopped_by_user"
             raise
@@ -379,6 +386,12 @@ class FinancialAgentGraph:
             if owns_trace:
                 await collector.persist(runtime.session)
 
+    async def _prompt(self, name: str, default: str) -> tuple[str, int]:
+        if self.prompt_service is None:
+            return default, 1
+        prompt = await self.prompt_service.get_active_prompt(_require_runtime().session, name)
+        return prompt.content, prompt.version
+
     async def _load_context(self, state: AgentState) -> dict[str, Any]:
         runtime = _require_runtime()
         session = runtime.session
@@ -389,12 +402,15 @@ class FinancialAgentGraph:
         )).scalars())
         history = [{"id": row.id, "role": row.role, "content": row.content} for row in rows]
         memories = await self.memory_store.list_memories(session, runtime.user.id, active_only=True)
+        planner_prompt, version = await self._prompt("planner", PLANNER_SYSTEM_PROMPT)
+        if (collector := get_active_collector()) is not None:
+            collector.record_prompt_version("planner", version)
         selection = await self.context_manager.select_context(
             session_id=state["session_id"],
             history=history,
             current_query=state["message"],
             long_term_memories=memories,
-            system_and_tools=PLANNER_SYSTEM_PROMPT,
+            system_and_tools=planner_prompt,
         )
         llm_calls = list(state.get("llm_calls", []))
         usage = _usage(state)
@@ -432,16 +448,14 @@ class FinancialAgentGraph:
         # Keep Planner isolated from cross-session watched_entity memories (while preserving
         # preference / domain_constraint / summary facts) so off-topic or underspecified
         # queries never silently auto-fill a client_id from long-term memory.
-        messages = [{"role": "system", "content": PLANNER_SYSTEM_PROMPT}]
+        prompt, version = await self._prompt("planner", PLANNER_SYSTEM_PROMPT)
+        messages = [{"role": "system", "content": prompt}]
         planner_stable = _planner_stable_context(state)
         if planner_stable:
             messages.append({"role": "system", "content": planner_stable})
         messages.append({"role": "user", "content": json.dumps(context, ensure_ascii=False, default=str)})
-        payload, usage = await self.llm.chat_json(
-            messages,
-            model=settings.qwen_planner_model,
-            temperature=0.0,
-        )
+        with trace_prompt("planner", version):
+            payload, usage = await self.llm.chat_json(messages, model=settings.qwen_planner_model, temperature=0.0)
         normalized_payload = _normalize_planner_payload(payload)
         try:
             plan = PlannerOutput.model_validate(normalized_payload)
@@ -489,11 +503,13 @@ class FinancialAgentGraph:
             plan.decision == "execute" and plan.tasks and not state.get("advice_intent_checked")
             and _ADVICE_INTENT_CANDIDATE.search(state["message"])
         ):
-            payload, usage = await self.llm.chat_json(
-                [{"role": "system", "content": ADVICE_INTENT_SYSTEM_PROMPT}, {"role": "user", "content": state["message"]}],
-                model=settings.qwen_fast_model,
-                temperature=0.0,
-            )
+            prompt, version = await self._prompt("advice_intent", ADVICE_INTENT_SYSTEM_PROMPT)
+            with trace_prompt("advice_intent", version):
+                payload, usage = await self.llm.chat_json(
+                    [{"role": "system", "content": prompt}, {"role": "user", "content": state["message"]}],
+                    model=settings.qwen_fast_model,
+                    temperature=0.0,
+                )
             intent_updates = {
                 "advice_intent_checked": True, "usage": (_usage(state) + usage).model_dump(),
                 "llm_calls": _append_llm_call(
@@ -694,11 +710,13 @@ class FinancialAgentGraph:
     async def _verified_clarification(self, state: AgentState, question: str | None) -> dict[str, Any]:
         # Confirm scope independently before asking for a slot. The scope check sees no client history,
         # memory, failed plan, or guessed identifier that could turn a self-contained request into a follow-up.
-        payload, usage = await self.llm.chat_json(
-            [{"role": "system", "content": REQUEST_SCOPE_SYSTEM_PROMPT}, {"role": "user", "content": state["message"]}],
-            model=settings.qwen_fast_model,
-            temperature=0.0,
-        )
+        prompt, version = await self._prompt("request_scope", REQUEST_SCOPE_SYSTEM_PROMPT)
+        with trace_prompt("request_scope", version):
+            payload, usage = await self.llm.chat_json(
+                [{"role": "system", "content": prompt}, {"role": "user", "content": state["message"]}],
+                model=settings.qwen_fast_model,
+                temperature=0.0,
+            )
         try:
             scope = RequestScopeOutput.model_validate(payload).scope
         except ValidationError:
@@ -1104,7 +1122,8 @@ class FinancialAgentGraph:
         answer_parts: list[str] = []
         total = _usage(state)
         writer_usage = LLMUsage()
-        messages = [{"role": "system", "content": WRITER_SYSTEM_PROMPT}]
+        system_prompt, version = await self._prompt("writer", WRITER_SYSTEM_PROMPT)
+        messages = [{"role": "system", "content": system_prompt}]
         if state.get("stable_context_message"):
             messages.append({"role": "system", "content": state["stable_context_message"]})
         messages.append({"role": "user", "content": json.dumps(prompt, ensure_ascii=False, default=str)})
@@ -1113,16 +1132,17 @@ class FinancialAgentGraph:
             model=settings.qwen_writer_model,
             temperature=0.2,
         )
-        async with aclosing(stream) if hasattr(stream, "aclose") else nullcontext(stream):
-            async for chunk in stream:
-                if chunk.delta:
-                    answer_parts.append(chunk.delta)
-                    runtime = _require_runtime()
-                    if runtime.token_callback:
-                        await _maybe_await(runtime.token_callback(chunk.delta))
-                if chunk.usage:
-                    total = total + chunk.usage
-                    writer_usage = writer_usage + chunk.usage
+        with trace_prompt("writer", version):
+            async with aclosing(stream) if hasattr(stream, "aclose") else nullcontext(stream):
+                async for chunk in stream:
+                    if chunk.delta:
+                        answer_parts.append(chunk.delta)
+                        runtime = _require_runtime()
+                        if runtime.token_callback:
+                            await _maybe_await(runtime.token_callback(chunk.delta))
+                    if chunk.usage:
+                        total = total + chunk.usage
+                        writer_usage = writer_usage + chunk.usage
         calls = _append_llm_call(
             state.get("llm_calls", []),
             _llm_call("writer", "答案生成", settings.qwen_writer_model, writer_usage),

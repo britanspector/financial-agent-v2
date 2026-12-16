@@ -149,6 +149,7 @@ class EvalRun(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    prompt_versions_json: Mapped[dict[str, int]] = mapped_column(JSON, default=dict, server_default="{}")
     evaluable_cases: Mapped[int] = mapped_column(Integer, default=0)
     overall_pass_rate: Mapped[float] = mapped_column(Float, default=0.0)
     funnel_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
@@ -256,6 +257,7 @@ class AgentTrace(Base):
     cache_hit_rate: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     models_used_json: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
     tags_json: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
+    prompt_versions_json: Mapped[dict[str, int]] = mapped_column(JSON, default=dict, server_default="{}")
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")
     error_message: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
@@ -295,6 +297,49 @@ class AgentObservation(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PromptTemplate(Base):
+    __tablename__ = "prompt_templates"
+    __table_args__ = (
+        Index("uq_prompt_templates_name_version", "name", "version", unique=True),
+        Index("idx_prompt_templates_name_label", "name", "label"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    label: Mapped[str] = mapped_column(String(32), index=True, default="draft", server_default="draft")
+    description: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    content: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(String(64))
+    model_config_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")
+    created_by: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class TraceScore(Base):
+    __tablename__ = "trace_scores"
+    __table_args__ = (
+        Index("idx_trace_scores_trace_name", "trace_id", "name"),
+        Index("idx_trace_scores_source_created", "source", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trace_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    observation_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    message_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    name: Mapped[str] = mapped_column(String(80), index=True)
+    source: Mapped[str] = mapped_column(String(32), index=True)
+    value: Mapped[float | None] = mapped_column(Float)
+    string_value: Mapped[str | None] = mapped_column(String(64))
+    comment: Mapped[str] = mapped_column(Text, default="", server_default="")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, server_default="{}")
+    created_by_user_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    created_by_username: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), index=True, default=lambda: datetime.now(timezone.utc),
+    )
 
 
 FIN_TABLES = {

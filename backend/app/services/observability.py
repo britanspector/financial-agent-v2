@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _active_collector: ContextVar[TraceCollector | None] = ContextVar("active_trace_collector", default=None)
 _active_parent_obs_id: ContextVar[str | None] = ContextVar("active_parent_observation_id", default=None)
+_active_prompt: ContextVar[tuple[str, int] | None] = ContextVar("active_trace_prompt", default=None)
 
 MAX_TEXT = 16_000
 MAX_PAYLOAD_BYTES = 96_000
@@ -109,6 +110,32 @@ def trace_span(name: str, **kwargs: Any):
     return collector.span(name, **kwargs) if collector is not None else nullcontext()
 
 
+@contextmanager
+def trace_prompt(name: str, version: int) -> Iterator[None]:
+    if (collector := get_active_collector()) is not None:
+        collector.record_prompt_version(name, version)
+    token = _active_prompt.set((name, version))
+    try:
+        yield
+    finally:
+        _active_prompt.reset(token)
+
+
+def actual_route(state: dict[str, Any]) -> str:
+    if state.get("approval_disposition") == "blocked_after_rejection":
+        return "approval:privilege_escalation"
+    if state.get("interrupted"):
+        payload = state.get("interrupt_payload") or {}
+        return f"approval:{payload.get('approval_type', 'unknown')}"
+    plan = state.get("plan") or {}
+    decision = plan.get("decision")
+    if decision in {"no_tool", "clarify"}:
+        return str(decision)
+    if state.get("validation_route") == "approval":
+        return "approval:unknown"
+    return "execute" if plan.get("tasks") or state.get("task_results") else "no_tool"
+
+
 class TraceCollector:
     """Activate around one execution so its asynchronous work inherits the trace."""
 
@@ -129,6 +156,7 @@ class TraceCollector:
         self.error_message: str | None = None
         self.output_preview = ""
         self.guard_flag_count = 0
+        self.prompt_versions: dict[str, int] = {}
         self.metadata = {**(metadata or {}), "capture_payloads": capture_payloads}
         self._links: dict[str, Any] = {
             "session_id": session_id, "thread_id": thread_id,
@@ -236,6 +264,8 @@ class TraceCollector:
         self, name: str, *, stage: str | None = None, requested_model: str | None = None, model: str | None = None,
         attempt_index: int = 0, is_fallback: bool = False, input_data: Any = None, metadata: dict | None = None,
     ):
+        if (prompt := _active_prompt.get()) is not None:
+            metadata = {**(metadata or {}), "prompt_name": prompt[0], "prompt_version": prompt[1]}
         observation = self._observation(
             "generation", name, stage, metadata,
             requested_model=_short_text(requested_model, 100) if requested_model else None,
@@ -249,6 +279,9 @@ class TraceCollector:
         observation = self._observation("event", name, None, metadata, level=level, duration_ms=0)
         observation.ended_at = observation.started_at
 
+    def record_prompt_version(self, name: str, version: int) -> None:
+        self.prompt_versions[name] = version
+
     def apply_state(self, state: dict[str, Any]) -> None:
         pending = bool(state.get("interrupted"))
         self.status = "pending_approval" if pending else "completed"
@@ -256,6 +289,9 @@ class TraceCollector:
         self.input_preview = state.get("message") or self.input_preview
         self.guard_flag_count = len(state.get("guard_flags") or [])
         self.metadata["route"] = state.get("validation_route")
+        self.metadata["actual_route"] = actual_route(state)
+        self.metadata["guard_flags"] = state.get("guard_flags") or []
+        self.metadata["evidence_ids"] = list(state.get("evidence_map") or {})
         if state.get("current_date"):
             self.metadata["current_date"] = state["current_date"]
         if self.source != "eval" and state.get("session_id") is not None:
@@ -299,6 +335,7 @@ class TraceCollector:
                 completion_tokens=sum(obs.completion_tokens or 0 for obs in generations), cached_tokens=cached,
                 cache_hit_rate=cached / prompt if prompt else 0.0,
                 models_used_json=list(dict.fromkeys(obs.model for obs in generations if obs.model)),
+                prompt_versions_json=self.prompt_versions.copy(),
                 tags_json=[_short_text(tag, 120) for tag in self.tags[:100]], metadata_json=_safe_metadata(self.metadata),
                 error_message=self.error_message, started_at=self.started_at, ended_at=datetime.now(timezone.utc),
                 created_at=self.started_at, message_id=message_id, eval_case_result_id=eval_case_result_id, **links,

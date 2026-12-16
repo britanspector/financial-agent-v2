@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
@@ -18,13 +18,55 @@ from app.agent.memory_store import extract_and_store_memories
 from app.api.deps import current_user
 from app.core.config import settings
 from app.core.redis_client import CoordinationStore, CoordinationUnavailableError
-from app.db.models import AppUser, ChatMessage, ChatSession
+from app.db.models import AppUser, ChatMessage, ChatSession, TraceScore
 from app.db.session import AsyncSessionLocal, get_session, session_factory_from
-from app.schemas import ChatRequest, ChatResponse
+from app.schemas import ChatRequest, ChatResponse, MessageFeedbackRequest, TraceScoreOut
 from app.services.chat_stream_manager import ChatStreamManager
 from app.services.observability import TraceCollector
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+@router.post("/messages/{message_id}/feedback", response_model=TraceScoreOut)
+async def submit_message_feedback(
+    message_id: int, payload: MessageFeedbackRequest, user: AppUser = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE, so acquire its writer lock before reading existing feedback.
+        await session.execute(update(ChatMessage).where(ChatMessage.id == message_id).values(id=ChatMessage.id))
+    message = await session.scalar(select(ChatMessage).where(ChatMessage.id == message_id).with_for_update())
+    if message is None:
+        raise HTTPException(404, "Message not found")
+    if message.role != "assistant":
+        raise HTTPException(422, "Feedback requires an assistant message")
+    if user.role != "admin":
+        owner_id = await session.scalar(select(ChatSession.user_id).where(ChatSession.id == message.session_id))
+        if owner_id != user.id:
+            raise HTTPException(403, "Message belongs to another user")
+
+    score = await session.scalar(select(TraceScore).where(
+        TraceScore.name == "user_feedback", TraceScore.source == "user", TraceScore.message_id == message.id,
+        TraceScore.created_by_user_id == user.id,
+    ))
+    metadata = message.metadata_json or {}
+    if score is None:
+        score = TraceScore(
+            message_id=message.id, name="user_feedback", source="user", created_by_user_id=user.id,
+        )
+        session.add(score)
+    score.trace_id = metadata.get("trace_id")
+    score.created_by_username = user.username
+    score.value = 1.0 if payload.rating == "thumbs_up" else 0.0
+    score.string_value = payload.rating
+    score.comment = payload.comment
+    message.metadata_json = {
+        **metadata, "feedback": {
+            "rating": payload.rating, "comment": payload.comment, "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    }
+    await session.commit()
+    return score
 
 
 async def _session_for_request(
@@ -163,13 +205,14 @@ async def chat(
     chat_session, user_message = await _prepare(payload, user, session)
     thread_id = f"session-{chat_session.id}-turn-{user_message.id}"
     factory = session_factory_from(session)
+    graph = _graph(request)
     collector = await TraceCollector.start(
         "chat", "financial_agent.run", session=session, policy_service=getattr(request.app.state, "policy_service", None),
         user=user, input_preview=payload.message, session_id=chat_session.id, thread_id=thread_id,
     )
     try:
         with collector.activate():
-            state = await _graph(request).run(
+            state = await graph.run(
                 payload.message,
                 session_id=chat_session.id,
                 user=user,
@@ -186,6 +229,12 @@ async def chat(
         await collector.persist(factory)
         raise
     await collector.persist(factory, message_id=assistant.id)
+    online_eval = getattr(request.app.state, "online_eval_service", None)
+    if online_eval is not None and collector.status == "completed":
+        await online_eval.maybe_schedule(
+            collector.trace_id, session_factory=factory, policy_service=request.app.state.policy_service,
+            llm=getattr(graph, "llm", None),
+        )
     if not state.get("interrupted"):
         _schedule_memory_extraction(
             request,
@@ -247,6 +296,7 @@ async def chat_stream(
             coordination=coordination,
             session_factory=session_factory,
             memory_scheduler=_schedule_memory,
+            online_eval_service=getattr(request.app.state, "online_eval_service", None),
             policy_service=getattr(request.app.state, "policy_service", None),
         )
     except CoordinationUnavailableError as exc:

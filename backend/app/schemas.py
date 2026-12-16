@@ -363,16 +363,81 @@ class EvalCaseResultOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class _TraceTimestampOut(BaseModel):
-    started_at: datetime
-    ended_at: datetime | None
-
+class _ObservabilityOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     @field_validator("started_at", "ended_at", "created_at", check_fields=False)
     @classmethod
     def utc_timestamp(cls, value: datetime | None) -> datetime | None:
         return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+class _TraceTimestampOut(_ObservabilityOut):
+    started_at: datetime
+    ended_at: datetime | None
+
+
+PromptLabel = Literal["production", "staging", "draft", "archived"]
+FeedbackRating = Literal["thumbs_up", "thumbs_down"]
+
+
+class PromptVersionCreate(BaseModel):
+    content: str = Field(min_length=1)
+    label: PromptLabel = "draft"
+    description: str = Field(default="", max_length=255)
+    model_config_json: dict[str, Any] = Field(default_factory=dict, alias="model_config")
+
+
+class PromptPromoteRequest(BaseModel):
+    label: PromptLabel = "production"
+
+
+class PromptTemplateOut(_ObservabilityOut):
+    id: int
+    name: str
+    version: int
+    label: PromptLabel
+    description: str
+    content: str
+    sha256: str
+    model_config_json: dict[str, Any]
+    created_by: str | None
+    created_at: datetime
+
+
+class PromptFamilyOut(BaseModel):
+    name: str
+    production: PromptTemplateOut | None
+    versions: list[PromptTemplateOut]
+
+
+class TraceScoreCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    value: float | None = Field(default=None, allow_inf_nan=False)
+    string_value: str | None = Field(default=None, max_length=64)
+    comment: str = ""
+    observation_id: str | None = Field(default=None, max_length=64)
+
+
+class TraceScoreOut(_ObservabilityOut):
+    id: int
+    trace_id: str | None
+    observation_id: str | None
+    message_id: int | None
+    name: str
+    source: Literal["user", "online_eval", "admin"]
+    value: float | None
+    string_value: str | None
+    comment: str
+    metadata_json: dict[str, Any]
+    created_by_user_id: int | None
+    created_by_username: str | None
+    created_at: datetime
+
+
+class MessageFeedbackRequest(BaseModel):
+    rating: FeedbackRating
+    comment: str = Field(default="", max_length=500)
 
 
 class AgentTraceOut(_TraceTimestampOut):
@@ -403,6 +468,7 @@ class AgentTraceOut(_TraceTimestampOut):
     cache_hit_rate: float
     models_used_json: list[str]
     tags_json: list[str]
+    prompt_versions_json: dict[str, int] = Field(default_factory=dict)
     metadata_json: dict[str, Any]
     error_message: str | None
     created_at: datetime
@@ -436,6 +502,7 @@ class AgentObservationOut(_TraceTimestampOut):
 
 class AgentTraceDetailOut(AgentTraceOut):
     observations: list[AgentObservationOut]
+    scores: list[TraceScoreOut] = Field(default_factory=list)
 
 
 class TraceListResponse(BaseModel):
@@ -464,6 +531,10 @@ class TraceSummaryOut(BaseModel):
     total_completion_tokens: int
     total_cached_tokens: int
     cache_hit_rate: float
+    feedback_up_count: int = 0
+    feedback_down_count: int = 0
+    online_red_checked_count: int = 0
+    online_red_fail_count: int = 0
     by_source: dict[str, int]
     by_status: dict[str, int]
     by_model: dict[str, int]
@@ -501,6 +572,7 @@ class EvalRunOut(BaseModel):
     evaluable_cases: int
     overall_pass_rate: float
     metrics_json: dict[str, Any]
+    prompt_versions_json: dict[str, int] = Field(default_factory=dict)
     funnel_metrics_json: dict[str, Any]
     root_cause_json: dict[str, Any]
     domain_metrics_json: dict[str, Any]
