@@ -15,9 +15,9 @@
 
 | 角色 | 演示账号 / 密码 | 默认首页 | 核心工作内容 |
 | :--- | :--- | :--- | :--- |
-| **投资顾问** | `advisor1` / `Advisor123!` | **智能对话** | 查询本人名下 20 位客户（`syn-user-0001`~`0020`）画像、两融流水、持仓与法规；点击 `[E#]` 查看结构化中文证据卡片；管理个人业务长期记忆与个人审批进度。 |
+| **投资顾问** | `advisor1` / `Advisor123!` | **智能对话** | 查询本人名下 20 位客户（`syn-user-0001`~`0020`）画像、两融流水、持仓与法规；点击 `[E#]` 查看结构化中文证据卡片；对助手回复提交点赞/点踩反馈；管理个人业务长期记忆与个人审批进度。 |
 | **合规审计员** | `compliance1` / `Compliance123!` | **审批中心** | 审批跨户查询与风控预警工单（批准/驳回/改参并异步续跑）；查阅全中文审计日志与风险工单台账；在**策略配置**页在线热更新风控预警线、平仓线与集中度阈值。 |
-| **研发管理员** | `admin1` / `Admin123!` | **评测看板** | 拥有全模块权限 + 研发观测能力：切换检索模式（`auto / hybrid / bm25`）、查看 **Agent 执行状态图**、**逐次 LLM 调用 Token 与 Prefix Cache 明细**、**CNT+RED 异步评测看板**、**全量策略热更新**及 **BFF/缓存实时性能观测**。 |
+| **研发管理员** | `admin1` / `Admin123!` | **评测看板** | 拥有全模块权限 + **本地化类 Langfuse LLMOps 控制台**：在**观测中心**查看全链路树形 Trace 瀑布图、单节点 **Playground 重放**与**线上异步 RED 合规巡检**；在 **Prompt 管理**页在线版本化热更新五大核心提示词；在**评测看板**将线上 BadCase 一键沉淀入评测数据集并发起异步回归。 |
 
 ---
 
@@ -40,7 +40,12 @@
 ### 4. CNT + RED 六层漏斗评测闭环
 - **6 层评测**：`CTX → OOSR → OOC → TCC → CNT` 串行短路漏斗 + `RED（金融合规红线）` 独立必评。
 - **高保真数据投影器**：自动剥离历史 Prompt、注入时间锚点（防止新规倒灌回答历史时点问题），对长时序流水保留起止时间、首尾记录与极值统计，避免截断误判。
-- **工程化评测资产**：版本化 Rubric 存放于 `eval/rubrics/`，支持人工校准（Cohen's Kappa）与四层根因归因。
+- **工程化评测资产**：版本化 Rubric 存放于 `eval/rubrics/`，数据库化可编辑评测集（`eval_dataset_items`）支持内置黄金集同步、在线增删改与 JSONL 导出，支持人工校准（Cohen's Kappa）与四层根因归因。
+
+### 5. 本地化类 Langfuse 可观测与 LLMOps 治理闭环（详见 [`docs/llmops_observability.md`](docs/llmops_observability.md)）
+- **全链路树形 Trace 与安全脱敏**：基于 `ContextVar` 自动采集 `chat / chat_stream / approval_resume / eval` 四类入口的树形 `Span / Generation / Event` 瀑布流；先执行密钥/Token 正则掩码再截断落库，支持通过策略中心热开关原文采集（`trace_capture_payloads`）与按保留期清理。
+- **单节点 Playground 重放与 Trace-to-Dataset 数据飞轮**：支持在任意 LLM `generation` 观测节点上一键还原消息序列、改参或切换模型重放并对比耗时/Token Delta；支持将线上异常或告警 Trace 自动反推工具链与路由草稿，一键沉淀为回归评测用例。
+- **版本化 Prompt 注册中心与多源合规评分**：纳管 `planner / writer / request_scope / advice_intent / rag_grade` 五大提示词家族（`pg_advisory_xact_lock` 版本锁 + `SHA256` 指纹 + Redis 代际号广播热更新 + 单轮 `production_snapshot` 一致性快照，Trace 与评测运行双向记录 `prompt_versions_json`）；统一聚合**终端用户赞踩反馈**、**研发人工评分**与**线上异步抽样 RED 合规巡检**（违规自动打上 `online_red_alert` 标签）。
 
 ---
 
@@ -116,12 +121,12 @@
 
 ```mermaid
 flowchart TD
-    FE["React 19 + TypeScript + Tailwind v4 工作台<br/>BFF 首屏水合 | rAF + 块级 Memo 流式对话 | 审批中心 | 评测看板 | 策略热更新"]
-    BE["FastAPI + SQLAlchemy 2.0 Async + Alembic<br/>BFF Bootstrap | JWT/RBAC | ChatStreamManager | Approval/Eval Workers | Policy Center"]
-    RD["Redis 7 (127.0.0.1:6379)<br/>分布式锁(Lua) | 幂等缓存 | Singleflight Cache | SSE 事件缓冲 & Pub/Sub | 策略广播"]
+    FE["React 19 + TypeScript + Tailwind v4 工作台<br/>BFF 首屏水合 | rAF + 块级 Memo 流式对话 | 审批中心 | 评测看板 & 数据集 | 观测中心 & Playground | Prompt 管理 | 策略热更新"]
+    BE["FastAPI + SQLAlchemy 2.0 Async + Alembic<br/>BFF Bootstrap | JWT/RBAC | ChatStreamManager | Approval/Eval Workers | Trace/Prompt/OnlineRED/Policy Services"]
+    RD["Redis 7 (127.0.0.1:6379)<br/>分布式锁(Lua) | 幂等缓存 | Singleflight Cache | SSE 事件缓冲 & Pub/Sub | 策略与 Prompt 代际广播"]
     LG["LangGraph V2 编排引擎<br/>Context → Planner → Validator → HITL → Parallel Executor → Evidence Gate → Stream Writer → Post Guard"]
     RAG["Agentic RAG 专家子图<br/>Hybrid (BM25 + Vector + RRF + Rerank) → Grade → Rewrite"]
-    PG["PostgreSQL 16 + pgvector (127.0.0.1:5433)<br/>12万+行复合索引账本 | 审批与工单唯一约束 | 策略配置 | 记忆 | 评测记录 | Checkpointer"]
+    PG["PostgreSQL 16 + pgvector (127.0.0.1:5433)<br/>12万+行复合索引账本 | 审批与工单唯一约束 | Trace/Observation/Score | Prompt 版本库 | 评测数据集 | 策略与记忆 | Checkpointer"]
 
     FE -->|"REST + Resumable SSE (Last-Event-ID)"| BE
     BE --> RD
@@ -135,22 +140,25 @@ flowchart TD
 ```text
 financial-agent-v2/
 ├── backend/
-│   ├── alembic/                # 9 个版本化数据库迁移 (0001 ~ 0009，含复合索引、唯一约束与策略表)
+│   ├── alembic/                # 12 个版本化数据库迁移 (0001 ~ 0012，含复合索引、Trace 观测、评测数据集、Prompt 版本与评分表)
 │   ├── app/
-│   │   ├── agent/              # LangGraph 主图、RAG 子图、5 层 Context、长期记忆、Checkpointer、多模型回退
-│   │   ├── api/                # workbench(BFF), policies, auth, clients, knowledge, sessions, chat, approvals, audit, memories, evals
+│   │   ├── agent/              # LangGraph 主图、RAG 子图、5 层 Context、长期记忆、Checkpointer、多模型回退与生成埋点
+│   │   ├── api/                # workbench(BFF), traces, prompts, policies, evals, chat, approvals, audit, memories, clients, knowledge, sessions, auth
 │   │   ├── core/               # 配置、JWT/Argon2 安全、RBAC 策略与治理摘要、分句级合规守卫、Redis 协调与缓存门面
-│   │   ├── db/                 # SQLAlchemy 异步模型（含复合索引定义）与演示数据导入脚本
-│   │   ├── eval/               # 异步并发 EvalRunWorker、限速器、Rubric 编译、数值保真投影器、跨家族 Judge 与归因
-│   │   └── services/           # SingleflightCache, PolicyService, ChatStreamManager, ApprovalResumeWorker, SSE 心跳, RAG, 行情限流与审计
+│   │   ├── db/                 # SQLAlchemy 异步模型（含业务账本、Trace/Observation/Score、PromptTemplate、EvalDatasetItem）与种子脚本
+│   │   ├── eval/               # 异步并发 EvalRunWorker、数据库化 DatasetService、限速器、Rubric 编译、数值保真投影器、跨家族 Judge
+│   │   └── services/           # TraceCollector, PromptService, OnlineRedEvalService, SingleflightCache, PolicyService, ChatStreamManager, ApprovalResumeWorker
 │   ├── scripts/                # 离线基准（S1~S4）+ 真 PG/Redis 在线压测与两阶段增量评测脚本
-│   └── tests/                  # 108 个全离线后端单测、迁移测试与竞态/边界回归测试
+│   └── tests/                  # 136 个全离线后端单测（含 Phase 1~3 LLMOps 闭环测试）、迁移测试与竞态/边界回归测试
 ├── frontend/
-│   ├── src/                    # React 19 + TypeScript + Vite 6 + Tailwind v4 + Zustand + Vitest (31 个测试)
+│   ├── src/                    # React 19 + TypeScript + Vite 6 + Tailwind v4 + Zustand + Vitest (50 个测试 / 11 个测试文件)
 │   └── scripts/                # 前端流式渲染对比压测脚本 (bench_stream_render.mjs)
+├── docs/
+│   ├── llmops_observability.md # 本地化类 Langfuse 可观测、Playground、数据集回流与 Prompt 热更新架构说明
+│   └── online_benchmark_report.md # 真 Docker PG 16 + Redis 7 在线压测与 30 题全量黄金集演进实录
 ├── eval/
 │   ├── rubrics/                # 4 份版本化 CNT+RED Markdown/YAML Rubric
-│   └── golden_set.jsonl        # 30 条 4 业务域黄金评测集
+│   └── golden_set.jsonl        # 30 条 4 业务域内置黄金评测集（支持一键同步至数据库评测集）
 ├── data/knowledge/             # 72 份券商法规/业务/研报文档与 96 切片向量索引
 └── docker-compose.yml          # PostgreSQL 16 + pgvector (5433) + Redis 7 (127.0.0.1:6379)
 ```
@@ -195,7 +203,7 @@ npm run dev
 
 ### 5. 一键运行全量自动化测试与四大场景压测
 ```powershell
-# 后端全离线回归（108 passed，不依赖外部网络/API）
+# 后端全离线回归（136 passed，不依赖外部网络/API）
 cd backend
 .\.venv\Scripts\python.exe -m pytest -q
 
@@ -205,7 +213,7 @@ cd backend
 .\.venv\Scripts\python.exe scripts\bench_chat_stream_resume.py
 .\.venv\Scripts\python.exe scripts\bench_s4_perf_cache_bff.py
 
-# 前端单测 + TypeScript 检查 + 生产构建（31 passed）+ 流式渲染基准
+# 前端单测 + TypeScript 检查 + 生产构建（50 passed）+ 流式渲染基准
 cd ..\frontend
 npm run test
 npm run build
